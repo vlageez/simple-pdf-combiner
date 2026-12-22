@@ -1,69 +1,77 @@
-# PDF Combiner
+# PDF, Image & Document Combiner
 
-A single-file web app that merges PDFs entirely in your browser. No server, no upload, no build step — your files never leave your device.
+A small browser app that combines PDFs, images, and documents into one PDF. Everything happens on your device: no server, no uploads.
 
 ## Use it
 
-Double-click `index.html`, or open it in any modern browser. It runs fine from `file://`.
+Open the app at https://vlageez.github.io/simple-pdf-combiner/, or open `index.html` in a modern browser. The app uses pdf-lib (`pdf-lib.min.js`) to read and assemble PDF pages. Keep `index.html` beside that library when using the repository files, or use **Download standalone HTML** in the app to create one self-contained file. The standalone file includes the library and works offline; it is larger because the PDF library is embedded.
 
-1. Drop PDFs onto the box (or click to pick them)
-2. Drag rows — or use the ↑ / ↓ buttons — to set the order
-3. Optionally narrow each file to a page range
-4. **Combine & download** → saves `combined.pdf`
+1. Drop files onto the box (or click to choose them).
+2. Drag rows — or use the ↑ / ↓ buttons — to set the output order.
+3. Optionally narrow a PDF or document to selected pages.
+4. Click **Combine & download** to save `combined.pdf`, or **Download standalone HTML** to save a single-file copy of the app.
+
+## Supported files
+
+| Type | Formats | What you get |
+|---|---|---|
+| PDF | PDF, AI (saved with PDF compatibility) | Original pages, unchanged |
+| Images | JPG, PNG, APNG, GIF, WebP, AVIF, BMP, ICO, SVG | One page per image (first frame if animated) |
+| Images, some browsers only | HEIC, TIFF, JPEG XL | Works where the browser can open them (such as Safari); otherwise the row says so |
+| Word | DOCX, DOCM, DOTX, DOTM | Text |
+| PowerPoint | PPTX, PPTM, POTX, PPSX and similar | Text, one page per slide, in presentation order |
+| Excel | XLSX, XLSM, XLTX, XLTM | Cell values, each visible sheet starting on a new page |
+| LibreOffice | ODT, ODP, ODS, ODG, their templates, and flat FODT/FODP/FODS/FODG | Text |
+| Apple | Pages, Keynote, Numbers | The preview stored in the file: a full PDF in older files, often only a first-page picture in newer ones |
+| Books and web | EPUB, HTML, RTF | Text |
+| Plain text | TXT, Markdown, CSV, JSON, XML, YAML, logs, subtitles, and most source code | Text in a fixed-width font |
+
+The old binary formats DOC, XLS, and PPT are not supported; save those as DOCX, XLSX, PPTX, or PDF first.
+
+### Document conversion
+
+Documents are converted from their **text only**. Fonts, styling, pictures, charts, headers and footers, footnotes, and speaker notes are left out, and table rows become `cell | cell` lines. Page numbers refer to the converted pages, not the original's. If appearance matters, export the document to PDF first and add that.
+
+The text stays searchable and selectable. Pages with characters outside the standard PDF fonts (Chinese, Arabic, Cyrillic, emoji, and so on) are added as pictures instead, so those pages can't be searched.
 
 ## Page ranges
 
 Leave the page box blank to include every page. Otherwise enter a comma-separated list:
 
-| Input      | Pages taken                |
-|------------|----------------------------|
-| *(blank)*  | all                        |
-| `3`        | page 3 only                |
-| `1-4`      | pages 1 through 4          |
-| `5-`       | page 5 to the end          |
-| `-3`       | start through page 3       |
+| Input | Pages taken |
+|---|---|
+| *(blank)* | all |
+| `3` | page 3 only |
+| `1-4` | pages 1 through 4 |
+| `5-` | page 5 to the end |
+| `-3` | start through page 3 |
 | `1-2, 7, 9-` | combinations of the above |
 
-Out-of-range or malformed input turns the field red and disables the Combine button until it's fixed.
+Out-of-range or malformed input turns the field red and disables the Combine button until it is fixed. Page ranges work for PDFs and documents.
+
+Each image becomes one page, sized to the image and scaled down if it is very large. Tiny images are enlarged so their page is at least 4 inches long.
 
 ## Features
 
-- Drag-and-drop or file picker; non-PDF files are ignored
-- Reorder by dragging, sort alphabetically, remove individual files, clear all
-- Live count of the pages that will end up in the output
-- Per-file error reporting — a damaged or locked PDF is flagged on its own row instead of failing the whole batch
-- Encrypted PDFs are read when possible; if one can't be opened, remove its password first
+- Drag-and-drop or file picker
+- Photos keep their correct rotation; SVGs are drawn at higher resolution
+- Reorder by dragging, sort alphabetically, remove individual files, or clear all
+- Live count of output pages
+- A damaged file is flagged on its own row and left out instead of stopping the whole merge
 - Light and dark themes follow your system setting; works on mobile widths
 
 ## Privacy
 
-Everything happens in the page: files are read with the File API, merged in memory, and handed back as a blob download. There is no backend and nothing is transmitted. To verify, open DevTools → Network and merge a file — you'll see no requests.
-
-## Offline use
-
-The page loads [pdf-lib](https://pdf-lib.js.org/) 1.17.1 from a CDN, so the *first* load needs internet. To make it work fully offline, download the library next to `index.html`:
-
-```bash
-curl -O https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js
-```
-
-Then change the script tag in `index.html` to:
-
-```html
-<script src="pdf-lib.min.js"></script>
-```
-
-## Hosting
-
-It's one static HTML file, so any static host works — GitHub Pages, Netlify, S3, or a folder on a shared drive. Nothing to configure.
+Input files are read and processed in the browser. The app has no backend and does not transmit your files. The standalone HTML embeds pdf-lib and needs no external library request. When using the repository's separate files, `pdf-lib.min.js` must be beside `index.html` (or the CDN fallback needs internet access).
 
 ## Limitations
 
-- Large PDFs are held in memory; merging several hundred-megabyte files may be slow or hit browser memory limits
-- Output PDFs are unencrypted, even if an input was protected
-- Form fields, annotations, and bookmarks are not guaranteed to survive the merge
-- Requires a browser with the File API and `async`/`await` (any release from the last several years)
+- Password-protected documents and very large archives are not supported. Spreadsheets stop at 20,000 rows per sheet.
+- Opening most document types needs a current browser.
+- Large files are held in memory; processing may be slow or hit browser memory limits.
+- Output PDFs are unencrypted, even if an input PDF was protected.
+- PDF form fields, annotations, and bookmarks are not guaranteed to survive merging.
 
 ## License
 
-Public domain — do whatever you like with it.
+Public domain. Open-source.

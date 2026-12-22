@@ -3,8 +3,18 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PDF Combiner — merge PDFs in your browser</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js"></script>
+<title>PDF, Image &amp; Document Combiner</title>
+<!-- The standalone download replaces this marked section with pdf-lib's bundled source. -->
+<!-- PDF_LIB_EXTERNAL_START -->
+<script id="pdf-lib-library" src="pdf-lib.min.js"></script>
+<!-- PDF_LIB_EXTERNAL_END -->
+<script>
+  const PDF_LIB_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js';
+  // Only if the bundled copy is missing (e.g. index.html moved on its own): use the CDN.
+  if (!window.PDFLib) {
+    document.write('<script src="' + PDF_LIB_CDN + '"><\/script>');
+  }
+</script>
 <style>
   :root{
     --bg:#f6f7f9; --panel:#ffffff; --ink:#15181d; --muted:#6b7280;
@@ -90,19 +100,20 @@
 </head>
 <body>
 <div class="wrap">
-  <h1>PDF Combiner</h1>
-  <p class="sub">Merge PDFs entirely on your device. Nothing is uploaded — there is no server.</p>
+  <h1>PDF, Image &amp; Document Combiner</h1>
+  <p class="sub">Combine PDFs, images, and documents on your device. Files are processed locally and never uploaded.</p>
 
-  <div id="drop" tabindex="0" role="button" aria-label="Choose PDF files">
-    <strong>Drop PDFs here</strong>
-    <span>or click to choose files</span>
+  <div id="drop" tabindex="0" role="button" aria-label="Choose PDF, image, or document files">
+    <strong>Drop PDFs, images, or documents here</strong>
+    <span>or click to choose — PDF, images, Word, PowerPoint, Excel, LibreOffice, EPUB, RTF, HTML, text and code</span>
   </div>
-  <input id="picker" type="file" accept="application/pdf,.pdf" multiple>
+  <input id="picker" type="file" multiple>
 
   <div class="bar">
     <span class="count" id="count">No files yet</span>
     <button id="sort" disabled>Sort by name</button>
     <button id="clear" disabled>Clear all</button>
+    <button id="standalone">Download standalone HTML</button>
     <button id="merge" class="primary" disabled>Combine &amp; download</button>
   </div>
 
@@ -111,13 +122,15 @@
 
   <p class="note">
     Page column: leave blank for all pages, or enter ranges like <code>1-3, 7, 10-</code>.
-    Drag rows (or use the arrow buttons) to set the order. Password-protected files are read
-    where possible; if one fails, remove its protection first.
+    Each image becomes one page. Documents are converted from their text only: pictures, charts and
+    original formatting are not kept, so export to PDF first if the look matters.
+    Drag rows (or use the arrow buttons) to set the order. If a password-protected file fails,
+    remove its protection first.
   </p>
 </div>
 
 <script>
-const { PDFDocument } = PDFLib;
+const { PDFDocument, StandardFonts, rgb } = window.PDFLib || {};
 
 const listEl   = document.getElementById('list');
 const dropEl   = document.getElementById('drop');
@@ -128,7 +141,8 @@ const mergeBtn = document.getElementById('merge');
 const clearBtn = document.getElementById('clear');
 const sortBtn  = document.getElementById('sort');
 
-let items = [];   // {id, name, size, bytes, pageCount, error, range}
+let items = [];        // see addFiles() for the fields
+let merging = false;
 let nextId = 1;
 
 /* ---------- helpers ---------- */
@@ -169,7 +183,8 @@ function parseRange(text, pageCount) {
 function outputPages() {
   let total = 0, bad = false;
   for (const it of items) {
-    if (it.error) continue;
+    if (it.error || it.loading) continue;
+    if (it.kind === 'image') { total += it.pageCount; continue; }
     const idx = parseRange(it.range, it.pageCount);
     if (!idx) { bad = true; continue; }
     total += idx.length;
@@ -211,14 +226,17 @@ function render() {
     name.title = it.name;
     const info = document.createElement('div');
     info.className = 'info' + (it.error ? ' err' : '');
-    info.textContent = it.error
-      ? it.error
-      : it.pageCount + ' page' + (it.pageCount === 1 ? '' : 's') + ' · ' + fmtSize(it.size);
+    info.textContent = it.error ? it.error : it.loading ? 'reading…' : [
+      it.kind === 'image' ? 'image · ' + Math.round(it.w) + ' × ' + Math.round(it.h)
+        : (it.kind === 'document' ? extOf(it.name).toUpperCase() + ' · ' : '') + plural(it.pageCount, 'page'),
+      it.kind === 'document' && it.layout !== 'mono' ? 'text only' : it.note,
+      fmtSize(it.size)
+    ].filter(Boolean).join(' · ');
     meta.append(name, info);
 
     li.append(grip, meta);
 
-    if (!it.error) {
+    if (!it.error && !it.loading && it.kind !== 'image') {
       const pages = document.createElement('input');
       pages.className = 'pages';
       pages.type = 'text';
@@ -256,7 +274,8 @@ function move(from, to) {
 }
 
 function updateBar() {
-  const usable = items.filter(it => !it.error).length;
+  const usable = items.filter(it => !it.error && !it.loading).length;
+  const loading = items.some(it => it.loading);
   const { total, bad } = outputPages();
 
   countEl.textContent = items.length === 0
@@ -266,90 +285,1067 @@ function updateBar() {
 
   clearBtn.disabled = items.length === 0;
   sortBtn.disabled  = items.length < 2;
-  mergeBtn.disabled = usable === 0 || bad || total === 0;
+  mergeBtn.disabled = merging || loading || usable === 0 || bad || total === 0;
+}
+
+/* ---------- image helpers ---------- */
+
+// Sniff the actual bytes, so a .png that is really a JPEG still works.
+const isJpegBytes = b => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+const isPngBytes  = b => b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+const looksSvg    = b => /<svg[\s>]/i.test(new TextDecoder().decode(b.subarray(0, 2048)));
+
+// Frame dimensions + EXIF orientation (1-8) read straight from a JPEG's bytes, so
+// page size never depends on how the browser happens to display the image.
+function jpegInfo(b) {
+  if (!isJpegBytes(b)) throw new Error('Not a JPEG file.');
+  let p = 2, orient = 1, w = 0, h = 0;
+  while (p + 4 <= b.length) {
+    if (b[p] !== 0xff) { p++; continue; }
+    const marker = b[p + 1];
+    if (marker === 0xff) { p++; continue; }
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { p += 2; continue; }
+    if (marker === 0xd9 || marker === 0xda) break;                       // EOI / start of scan
+    const len = (b[p + 2] << 8) | b[p + 3];
+    if (len < 2) break;
+    const seg = p + 4, end = p + 2 + len;
+    if (marker === 0xe1 && seg + 6 <= b.length && b[seg] === 0x45 && b[seg + 1] === 0x78 &&
+        b[seg + 2] === 0x69 && b[seg + 3] === 0x66 && b[seg + 4] === 0 && b[seg + 5] === 0) {
+      orient = exifOrient(b, seg + 6, end);                              // Exif\0\0 payload
+    } else if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      h = (b[seg + 1] << 8) | b[seg + 2];                                // SOF frame size
+      w = (b[seg + 3] << 8) | b[seg + 4];
+      if (w && h) break;                                                 // APP segments come first
+    }
+    p = end;
+  }
+  if (!w || !h) throw new Error('Could not read this JPEG.');
+  const swap = orient >= 5;                                              // orientations 5-8 are quarter turns
+  return { w: swap ? h : w, h: swap ? w : h, orient };
+}
+
+// Orientation tag out of the TIFF header inside an Exif APP1 payload (1 if absent/odd).
+function exifOrient(b, t, end) {
+  if (t + 8 > end) return 1;
+  const le = b[t] === 0x49;                                              // "II" little-endian, else "MM"
+  const u16 = o => le ? (b[o] | (b[o + 1] << 8)) : ((b[o] << 8) | b[o + 1]);
+  const u32 = o => le ? ((b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0)
+                      : (((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0);
+  if (u16(t + 2) !== 42) return 1;
+  const ifd = t + u32(t + 4);
+  if (ifd + 2 > end) return 1;
+  const n = u16(ifd);
+  for (let i = 0; i < n; i++) {
+    const e = ifd + 2 + i * 12;
+    if (e + 12 > end) break;
+    if (u16(e) === 0x0112) {                                             // tag 0x0112 = Orientation
+      const v = u16(e + 8);
+      return v >= 1 && v <= 8 ? v : 1;
+    }
+  }
+  return 1;
+}
+
+function pngSize(b) {
+  if (!isPngBytes(b) || b.length < 24) throw new Error('Not a readable PNG file.');
+  const w = ((b[16] << 24) | (b[17] << 16) | (b[18] << 8) | b[19]) >>> 0;
+  const h = ((b[20] << 24) | (b[21] << 16) | (b[22] << 8) | b[23]) >>> 0;
+  if (!w || !h) throw new Error('Could not read this PNG.');
+  return { w, h };
+}
+
+// pdf-lib loops forever on a PNG whose pixel data is cut short, so check the whole file first.
+async function pngIsComplete(b) {
+  const view = new DataView(b.buffer, b.byteOffset, b.byteLength), data = [];
+  let p = 8, ended = false;
+  while (!ended && p + 12 <= b.length) {
+    const len = view.getUint32(p), type = view.getUint32(p + 4);
+    if (p + 12 + len > b.length) return false;
+    if (type === 0x49444154) data.push(b.subarray(p + 8, p + 8 + len));   // IDAT
+    ended = type === 0x49454e44;                                          // IEND
+    p += 12 + len;
+  }
+  if (!ended || !data.length) return false;
+  if (typeof DecompressionStream === 'undefined') return true;
+  try {
+    const reader = new Blob(data).stream().pipeThrough(new DecompressionStream('deflate')).getReader();
+    while (!(await reader.read()).done) { /* only checking that it unpacks */ }
+    return true;
+  } catch (e) { return false; }
+}
+
+function svgAttrs(tag) {
+  const out = {};
+  for (const m of tag.matchAll(/\b([\w:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi))
+    out[m[1].toLowerCase()] = m[2].replace(/^["']|["']$/g, '');
+  return out;
+}
+
+// Intrinsic size of an SVG: numeric width/height, else the viewBox, else 800x600.
+function svgSize(text) {
+  const m = /<svg\b[^>]*>/i.exec(text);
+  if (!m) throw new Error('Not a valid SVG file.');
+  const a = svgAttrs(m[0]);
+  const num = v => { const x = /^([\d.]+)(px)?$/i.exec((v || '').trim()); return x ? parseFloat(x[1]) : 0; };
+  let w = num(a.width), h = num(a.height);
+  if (!(w > 0) || !(h > 0)) {
+    const p = (a.viewbox || '').trim().split(/[\s,]+/).map(Number);
+    if (p.length === 4 && p[2] > 0 && p[3] > 0) { if (!(w > 0)) w = p[2]; if (!(h > 0)) h = p[3]; }
+  }
+  return { w: w > 0 ? w : 800, h: h > 0 ? h : 600 };
+}
+
+// Give a size-less SVG an explicit size before decoding so it renders at the right scale.
+function withSvgSize(text) {
+  const m = /<svg\b[^>]*>/i.exec(text);
+  if (!m) return text;
+  const s = svgSize(text);
+  const tag = m[0]
+    .replace(/\bwidth\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i, '')
+    .replace(/\bheight\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/i, '')
+    .replace(/\s*\/?>$/, ' width="' + s.w + '" height="' + s.h + '">');
+  return text.slice(0, m.index) + tag + text.slice(m.index + m[0].length);
+}
+
+function loadImage(src) {
+  return new Promise((ok, no) => {
+    const im = new Image();
+    im.onload = () => ok(im);
+    im.onerror = () => no(new Error('This browser can\'t open this image format — convert it to JPG or PNG first.'));
+    im.src = src;
+  });
+}
+
+async function canvasBytes(cv, type) {
+  const blob = await new Promise(ok => cv.toBlob(ok, type, 0.95));
+  if (!blob) throw new Error('Could not convert this image.');
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+// Draw the image onto a canvas and hand back encoded bytes (PNG by default).
+async function rasterize(it, outType) {
+  const src = it.format === 'svg'
+    ? URL.createObjectURL(new Blob([withSvgSize(new TextDecoder().decode(it.bytes))],
+                                  { type: 'image/svg+xml' }))
+    : URL.createObjectURL(new Blob([it.bytes], { type: it.mime || '' }));
+  try {
+    const im = await loadImage(src);
+    const w = it.w || im.naturalWidth || im.width;
+    const h = it.h || im.naturalHeight || im.height;
+    if (!(w > 0 && h > 0)) throw new Error('Could not read this image.');
+    const MAX_PX = 12e6;                                  // keep canvas memory in check
+    let s = it.format === 'svg' ? 3 : 1;                  // vector art renders sharper at 3x
+    if (w * h * s * s > MAX_PX) s = Math.max(0.2, Math.sqrt(MAX_PX / (w * h)));
+    const cv = document.createElement('canvas');
+    cv.width  = Math.max(1, Math.round(w * s));
+    cv.height = Math.max(1, Math.round(h * s));
+    cv.getContext('2d').drawImage(im, 0, 0, cv.width, cv.height);
+    return { bytes: await canvasBytes(cv, outType || 'image/png') };
+  } finally {
+    URL.revokeObjectURL(src);
+  }
+}
+
+// Hand pdf-lib something it can embed for this image.
+async function embedImage(out, it) {
+  if (it.format === 'jpeg') {
+    if (it.orient === 1) return await out.embedJpg(it.bytes);      // untouched, lossless
+    const r = await rasterize(it, 'image/jpeg');                   // EXIF rotation baked in
+    return await out.embedJpg(r.bytes);
+  }
+  if (it.format === 'png') {
+    try { return await out.embedPng(it.bytes); } catch (e) { /* unusual flavour → rasterize below */ }
+  }
+  const r = await rasterize(it, 'image/png');
+  return await out.embedPng(r.bytes);
+}
+
+// Image pixels → page size in points: 96dpi pixels at 72dpi points, long edge capped
+// at 1123pt, and tiny images enlarged so their page is at least 4 inches (288pt) long.
+function pageBox(w, h) {
+  let pw = w * 0.75, ph = h * 0.75;
+  const longest = Math.max(pw, ph);
+  if (longest > 1123) { pw = pw * 1123 / longest; ph = ph * 1123 / longest; }
+  if (longest < 288) { pw = pw * 288 / longest; ph = ph * 288 / longest; }
+  return [Math.max(1, pw), Math.max(1, ph)];
+}
+
+// Read a dropped image: bytes + intrinsic size (+ EXIF orientation for JPEGs).
+async function readImageMeta(item) {
+  const b = item.bytes;
+  if (isJpegBytes(b)) {
+    const i = jpegInfo(b);
+    item.format = 'jpeg'; item.w = i.w; item.h = i.h; item.orient = i.orient;
+  } else if (isPngBytes(b)) {
+    const s = pngSize(b);
+    item.format = 'png'; item.w = s.w; item.h = s.h;
+  } else if (looksSvg(b)) {
+    const s = svgSize(new TextDecoder().decode(b));
+    item.format = 'svg'; item.w = s.w; item.h = s.h;
+  } else {
+    const src = URL.createObjectURL(new Blob([b], { type: item.mime || '' }));
+    try {
+      const im = await loadImage(src);
+      item.w = im.naturalWidth || im.width;
+      item.h = im.naturalHeight || im.height;
+    } finally {
+      URL.revokeObjectURL(src);
+    }
+    if (!(item.w > 0 && item.h > 0)) throw new Error('Could not read this image in this browser.');
+    item.format = 'other';
+  }
+  // Headers can look fine on a damaged file, so make sure the picture itself decodes.
+  if (item.format === 'jpeg' || item.format === 'png') {
+    const src = URL.createObjectURL(new Blob([b]));
+    try {
+      if (item.format === 'png' && !await pngIsComplete(b)) throw new Error('incomplete');
+      await (await loadImage(src)).decode();
+    }
+    catch (e) { throw new Error('This image is damaged or incomplete.'); }
+    finally { URL.revokeObjectURL(src); }
+  }
+  item.pageCount = 1;
+}
+
+/* ---------- file types ---------- */
+
+const words = s => s.trim().split(/\s+/);
+const EXT = {};      // extension -> { kind, format }
+const addExt = (list, kind, format) => words(list).forEach(e => { EXT[e] = { kind, format: format || e }; });
+addExt('pdf ai', 'pdf');
+addExt('jpg jpeg jfif pjpeg pjp png apng gif webp avif bmp dib ico cur svg tif tiff heic heif jxl', 'image');
+addExt('docx docm dotx dotm', 'document', 'docx');
+addExt('pptx pptm potx potm ppsx ppsm', 'document', 'pptx');
+addExt('xlsx xlsm xltx xltm', 'document', 'xlsx');
+addExt('odt ott odp otp ods ots odg otg', 'document', 'odf');
+addExt('fodt fodp fods fodg', 'document', 'fodf');
+addExt('epub', 'document');
+addExt('rtf', 'document');
+addExt('html htm xhtml', 'document', 'html');
+addExt('pages key numbers', 'document', 'iwork');
+addExt('doc dot xls xlt ppt pps pot', 'document', 'legacy');
+addExt(`txt text md markdown rst log csv tsv json jsonl ndjson geojson xml xsd xsl yaml yml toml ini cfg conf
+  properties tex bib srt vtt ics vcf eml diff patch js mjs cjs ts tsx jsx vue svelte css scss sass less py pyw
+  ipynb rb php java kt kts scala groovy c h cc cpp cxx hpp cs fs vb go rs swift m mm dart lua pl pm r jl hs
+  clj ex exs erl sql sh bash zsh fish bat cmd ps1 gradle cmake graphql proto`, 'document', 'text');
+
+const extOf = name => (/\.([^.]+)$/.exec(name) || [, ''])[1].toLowerCase();
+
+// Decide how to treat a file: extension first, then the type the browser reports.
+function classify(file) {
+  const ext = extOf(file.name), type = file.type || '';
+  if (Object.hasOwn(EXT, ext)) return EXT[ext];
+  if (type === 'application/pdf') return { kind: 'pdf', format: 'pdf' };
+  if (type.startsWith('image/')) return { kind: 'image', format: '' };
+  if (type.startsWith('text/')) return { kind: 'document', format: 'text' };
+  return null;
+}
+
+/* ---------- reading ZIP containers and XML ---------- */
+
+const MAX_ENTRY = 80 * 1024 * 1024, MAX_TOTAL = 300 * 1024 * 1024;
+
+// Index a ZIP-based document; entries are only decompressed when asked for, within limits.
+function openZip(bytes) {
+  if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0)
+    throw new Error('This file is password-protected or in an old binary format. Re-save it without a password in a current format.');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let eocd = -1;
+  for (let p = bytes.length - 22; p >= Math.max(0, bytes.length - 65557); p--) {
+    if (view.getUint32(p, true) === 0x06054b50) { eocd = p; break; }
+  }
+  if (eocd < 0) throw new Error('This document is damaged or incomplete.');
+  const count = view.getUint16(eocd + 10, true);
+  let p = view.getUint32(eocd + 16, true);
+  if (count === 0xffff || p === 0xffffffff) throw new Error('This document is too large to read here (ZIP64).');
+
+  const entries = new Map();
+  for (let i = 0; i < count; i++) {
+    if (p + 46 > bytes.length || view.getUint32(p, true) !== 0x02014b50)
+      throw new Error('This document is damaged or incomplete.');
+    const nameLen = view.getUint16(p + 28, true);
+    const name = new TextDecoder().decode(bytes.subarray(p + 46, p + 46 + nameLen));
+    entries.set(name, {
+      flags: view.getUint16(p + 8, true), method: view.getUint16(p + 10, true),
+      packed: view.getUint32(p + 20, true), size: view.getUint32(p + 24, true),
+      local: view.getUint32(p + 42, true)
+    });
+    p += 46 + nameLen + view.getUint16(p + 30, true) + view.getUint16(p + 32, true);
+  }
+
+  let total = 0;
+  async function read(name) {
+    const e = entries.get(name);
+    if (!e) return null;
+    if (e.flags & 1) throw new Error('Password-protected documents are not supported.');
+    if (e.size > MAX_ENTRY || (total += e.size) > MAX_TOTAL)
+      throw new Error('This document is too large to process safely in the browser.');
+    if (e.local + 30 > bytes.length || view.getUint32(e.local, true) !== 0x04034b50)
+      throw new Error('This document is damaged or incomplete.');
+    const at = e.local + 30 + view.getUint16(e.local + 26, true) + view.getUint16(e.local + 28, true);
+    if (at + e.packed > bytes.length) throw new Error('This document is damaged or incomplete.');
+    const packed = bytes.subarray(at, at + e.packed);
+    if (e.method === 0) return packed;
+    if (e.method !== 8) throw new Error('This document uses an unsupported compression method.');
+    if (typeof DecompressionStream === 'undefined')
+      throw new Error('This browser is too old to open this document. Please update it.');
+
+    const data = new Uint8Array(e.size);
+    let n = 0;
+    try {
+      const reader = new Blob([packed]).stream().pipeThrough(new DecompressionStream('deflate-raw')).getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (n + value.length > e.size) { await reader.cancel(); throw new Error('size'); }
+        data.set(value, n);
+        n += value.length;
+      }
+    } catch (err) { n = -1; }
+    if (n !== e.size) throw new Error('This document is damaged or incomplete.');
+    return data;
+  }
+
+  return {
+    names: [...entries.keys()],
+    has: name => entries.has(name),
+    bytes: read,
+    async xml(name) { const b = await read(name); return b && parseXml(b, name); }
+  };
+}
+
+function parseXml(bytes, name) {
+  // Decode as text first: DOMParser takes a string, and the declared encoding is ignored for strings.
+  const xml = new DOMParser().parseFromString(decodeText(bytes), 'application/xml');
+  if (xml.getElementsByTagName('parsererror').length) throw new Error('Could not read ' + name + ' in this document.');
+  return xml;
+}
+
+// UTF-8/UTF-16 by byte-order mark, else UTF-8 if valid, else Windows-1252.
+function decodeText(b) {
+  if (b[0] === 0xff && b[1] === 0xfe) return new TextDecoder('utf-16le').decode(b);
+  if (b[0] === 0xfe && b[1] === 0xff) return new TextDecoder('utf-16be').decode(b);
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(b); }
+  catch (e) { return new TextDecoder('windows-1252').decode(b); }
+}
+
+// Resolve a link found inside a package part against that part's folder.
+function resolvePath(dir, href) {
+  let h = href.replace(/[?#].*$/, '');
+  try { h = decodeURIComponent(h); } catch (e) { /* keep as written */ }
+  const out = h.startsWith('/') ? [] : dir.split('/').filter(Boolean);
+  for (const part of h.split('/')) {
+    if (part === '..') out.pop();
+    else if (part && part !== '.') out.push(part);
+  }
+  return out.join('/');
+}
+const dirOf = path => path.slice(0, path.lastIndexOf('/') + 1);
+
+const W_NS     = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const A_NS     = 'http://schemas.openxmlformats.org/drawingml/2006/main';
+const R_NS     = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+const M_NS     = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
+const MC_NS    = 'http://schemas.openxmlformats.org/markup-compatibility/2006';
+const TEXT_NS  = 'urn:oasis:names:tc:opendocument:xmlns:text:1.0';
+const TABLE_NS = 'urn:oasis:names:tc:opendocument:xmlns:table:1.0';
+const DRAW_NS  = 'urn:oasis:names:tc:opendocument:xmlns:drawing:1.0';
+const OFFICE_NS = 'urn:oasis:names:tc:opendocument:xmlns:office:1.0';
+const PRES_NS  = 'urn:oasis:names:tc:opendocument:xmlns:presentation:1.0';
+
+const all = (node, local) => [...node.getElementsByTagNameNS('*', local)];
+const child = (node, local) => [...node.children].find(c => c.localName === local);
+
+// Word and PowerPoint store some objects twice (new format + fallback). Read one copy only.
+const pickAlternate = n => child(n, 'Choice') || child(n, 'Fallback');
+
+const PAGE_BREAK = '\f';
+const flatCell = paras => paras.filter(s => s !== PAGE_BREAK).join(' / ').replace(/\s*\n\s*/g, ' ').trim();
+
+function joinRow(cells) {
+  const row = [...cells];
+  while (row.length && !row[row.length - 1]) row.pop();
+  return row.join(' | ');
+}
+
+/* ---------- Word ---------- */
+
+const wAttr = (n, a) => n.getAttributeNS(W_NS, a);
+const wOn = n => !!n && !['0', 'false', 'off'].includes(wAttr(n, 'val') || '');
+
+function docxBlocks(container, out) {
+  for (const n of container.children) {
+    if (n.namespaceURI === MC_NS) { const pick = pickAlternate(n); if (pick) docxBlocks(pick, out); continue; }
+    switch (n.localName) {
+      case 'p': docxPara(n, out); break;
+      case 'tbl': docxRows(n, out); break;
+      case 'sdt': { const c = child(n, 'sdtContent'); if (c) docxBlocks(c, out); break; }
+      case 'customXml': case 'ins': case 'moveTo': case 'smartTag': docxBlocks(n, out); break;
+    }                                                        // del / moveFrom: deleted text, left out
+  }
+}
+
+function docxRows(node, out) {
+  for (const n of node.children) {
+    if (n.localName === 'tr') {
+      if (child(n, 'trPr') && child(child(n, 'trPr'), 'del')) continue;         // deleted row
+      const cells = [];
+      (function collect(row) {
+        for (const c of row.children) {
+          if (c.localName === 'tc') { const sub = []; docxBlocks(c, sub); cells.push(flatCell(sub)); }
+          else if (['sdt', 'sdtContent', 'customXml'].includes(c.localName)) collect(c);
+        }
+      })(n);
+      const row = joinRow(cells);
+      if (row) out.push(row);
+    } else if (['sdt', 'sdtContent', 'customXml'].includes(n.localName)) docxRows(n, out);
+  }
+}
+
+function docxPara(p, out) {
+  const st = { text: '', fields: [], boxes: [], bullet: false, breakBefore: false };
+  docxRuns(p, st);
+  if (st.breakBefore) out.push(PAGE_BREAK);
+  st.text.split(PAGE_BREAK).forEach((part, i) => {
+    if (i) out.push(PAGE_BREAK);
+    if (part.trim()) out.push((st.bullet && !i ? '• ' : '') + part.trim());
+  });
+  st.boxes.forEach(b => docxBlocks(b, out));
+}
+
+function docxRuns(node, st) {
+  for (const n of node.children) {
+    if (n.namespaceURI === M_NS) { st.text += all(n, 't').map(t => t.textContent).join(''); continue; }
+    if (n.namespaceURI !== W_NS) { docxBoxes(n, st.boxes); continue; }
+    const hidden = st.fields.includes(true);                 // inside a field's code, not its result
+    switch (n.localName) {
+      case 'pPr': {
+        const num = child(n, 'numPr'), id = num && child(num, 'numId');
+        const style = child(n, 'pStyle');
+        st.bullet = num ? !(id && wAttr(id, 'val') === '0') : !!style && /^List(Bullet|Number)/.test(wAttr(style, 'val') || '');
+        st.breakBefore = wOn(child(n, 'pageBreakBefore'));
+        break;
+      }
+      case 'rPr': case 'sdtPr': case 'sdtEndPr': case 'del': case 'moveFrom': case 'delText': case 'instrText': break;
+      case 'fldChar': {
+        const type = wAttr(n, 'fldCharType');
+        if (type === 'begin') st.fields.push(true);
+        else if (type === 'separate' && st.fields.length) st.fields[st.fields.length - 1] = false;
+        else if (type === 'end') st.fields.pop();
+        break;
+      }
+      case 't': if (!hidden) st.text += n.textContent; break;
+      case 'tab': case 'ptab': if (!hidden) st.text += '\t'; break;
+      case 'br': if (!hidden) st.text += wAttr(n, 'type') === 'page' ? PAGE_BREAK : '\n'; break;
+      case 'cr': if (!hidden) st.text += '\n'; break;
+      case 'noBreakHyphen': if (!hidden) st.text += '-'; break;
+      case 'drawing': case 'pict': case 'object': docxBoxes(n, st.boxes); break;
+      default: docxRuns(n, st);                              // r, hyperlink, ins, fldSimple, sdt…
+    }
+  }
+}
+
+// Text boxes sit inside the paragraph they are anchored to: gather each one once.
+function docxBoxes(n, boxes) {
+  if (n.localName === 'txbxContent') { boxes.push(n); return; }
+  if (n.localName === 'AlternateContent') { const pick = pickAlternate(n); if (pick) docxBoxes(pick, boxes); return; }
+  for (const c of n.children) docxBoxes(c, boxes);
+}
+
+async function readDocx(zip) {
+  const xml = await zip.xml('word/document.xml');
+  const body = xml && all(xml, 'body')[0];
+  if (!body) throw new Error('This is not a Word document.');
+  const paras = [];
+  docxBlocks(body, paras);
+  return { layout: 'page', paras };
+}
+
+/* ---------- PowerPoint and Excel ---------- */
+
+async function relationships(zip, part) {
+  const dir = dirOf(part), xml = await zip.xml(dir + '_rels/' + part.slice(dir.length) + '.rels');
+  const map = new Map();
+  if (xml) for (const r of all(xml, 'Relationship'))
+    map.set(r.getAttribute('Id'), { type: r.getAttribute('Type') || '', path: resolvePath(dir, r.getAttribute('Target') || '') });
+  return map;
+}
+
+function drawingParas(node, out) {
+  for (const n of node.children) {
+    if (n.namespaceURI === MC_NS) { const pick = pickAlternate(n); if (pick) drawingParas(pick, out); continue; }
+    if (n.namespaceURI === A_NS && n.localName === 'p') {
+      let text = '';
+      for (const r of n.children) {
+        if (r.localName === 'br') text += '\n';
+        else if (r.localName === 'r' || r.localName === 'fld') text += all(r, 't').map(t => t.textContent).join('');
+        else if (r.localName !== 'pPr' && r.localName !== 'endParaRPr') text += all(r, 't').map(t => t.textContent).join('');
+      }
+      text = text.replace(/\v/g, '\n').trim();
+      if (text) out.push(text);
+    } else if (n.namespaceURI === A_NS && n.localName === 'tr') {
+      const row = joinRow([...n.children].filter(c => c.localName === 'tc')
+        .map(c => { const sub = []; drawingParas(c, sub); return flatCell(sub); }));
+      if (row) out.push(row);
+    } else drawingParas(n, out);
+  }
+}
+
+async function readPptx(zip) {
+  const main = 'ppt/presentation.xml', xml = await zip.xml(main), rels = await relationships(zip, main);
+  let names = !xml ? [] : all(xml, 'sldId')                  // the order shown in PowerPoint
+    .map(s => (rels.get(s.getAttributeNS(R_NS, 'id')) || {}).path).filter(n => n && zip.has(n));
+  if (!names.length) {
+    const num = n => +/(\d+)\.xml$/i.exec(n)[1];
+    names = zip.names.filter(n => /^ppt\/slides\/slide\d+\.xml$/i.test(n)).sort((a, b) => num(a) - num(b));
+  }
+  if (!names.length) throw new Error('No slides found in this presentation.');
+  const slides = [];
+  for (const n of names) {
+    const lines = [];
+    drawingParas((await zip.xml(n)).documentElement, lines);
+    slides.push(lines);
+  }
+  return { layout: 'slide', slides };
+}
+
+const colIndex = ref => [...ref.replace(/[^A-Za-z]/g, '').toUpperCase()].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
+const MAX_ROWS = 20000;
+
+// Number formats that mean "date or time", so 45292 prints as 2024-01-01.
+async function excelDateStyles(zip, path) {
+  const xml = path && await zip.xml(path), dates = new Set();
+  if (!xml) return dates;
+  const custom = new Map(all(xml, 'numFmt').map(f => [f.getAttribute('numFmtId'), f.getAttribute('formatCode') || '']));
+  const xfs = all(xml, 'cellXfs')[0];
+  if (xfs) [...xfs.children].forEach((x, i) => {
+    const id = x.getAttribute('numFmtId') || '0', n = +id;
+    const code = (custom.get(id) || '').replace(/"[^"]*"|\\.|\[[^\]]*\]/g, '');
+    if ((n >= 14 && n <= 22) || (n >= 45 && n <= 47) || /[dyhs]/i.test(code)) dates.add(i);
+  });
+  return dates;
+}
+
+function excelDate(v, from1904) {
+  const serial = v + (from1904 ? 1462 : 0);
+  if (!(serial >= 0) || serial > 2958466) return String(v);
+  const iso = new Date(Math.round((serial - (serial < 60 ? 25568 : 25569)) * 86400) * 1000).toISOString();
+  const day = iso.slice(0, 10), time = iso.slice(11, iso.slice(17, 19) === '00' ? 16 : 19);
+  return serial < 1 ? time : serial % 1 ? day + ' ' + time : day;
+}
+
+async function readXlsx(zip) {
+  const main = 'xl/workbook.xml', xml = await zip.xml(main), rels = await relationships(zip, main);
+  if (!xml) throw new Error('This is not an Excel workbook.');
+  const partOf = kind => ([...rels.values()].find(r => r.type.endsWith('/' + kind)) || {}).path;
+  const richText = n => all(n, 't').filter(t => t.parentNode.localName !== 'rPh').map(t => t.textContent).join('');
+
+  const stringsPath = partOf('sharedStrings'), strings = stringsPath && await zip.xml(stringsPath);
+  const shared = strings ? all(strings, 'si').map(richText) : [];
+  const dates = await excelDateStyles(zip, partOf('styles'));
+  const pr = all(xml, 'workbookPr')[0], from1904 = !!pr && ['1', 'true'].includes(pr.getAttribute('date1904'));
+
+  const paras = [];
+  for (const sheet of all(xml, 'sheet')) {
+    if ((sheet.getAttribute('state') || 'visible') !== 'visible') continue;
+    const rel = rels.get(sheet.getAttributeNS(R_NS, 'id'));
+    if (!rel || !rel.type.endsWith('/worksheet') || !zip.has(rel.path)) continue;
+    const rows = [];
+    for (const row of all(await zip.xml(rel.path), 'row')) {
+      const cells = [];
+      for (const c of row.children) {
+        if (c.localName !== 'c') continue;
+        const ref = c.getAttribute('r'), at = ref ? colIndex(ref) : cells.length;
+        const type = c.getAttribute('t') || 'n', v = child(c, 'v'), raw = v ? v.textContent : '';
+        let text = raw;
+        if (type === 's') text = shared[+raw] || '';
+        else if (type === 'inlineStr') text = richText(c);
+        else if (type === 'b') text = raw === '1' ? 'TRUE' : 'FALSE';
+        else if (type === 'n' && raw) text = dates.has(+(c.getAttribute('s') || 0)) ? excelDate(+raw, from1904) : String(+(+raw).toPrecision(15));
+        while (cells.length < at && cells.length < 16384) cells.push('');
+        cells[at] = text.replace(/\s+/g, ' ').trim();
+      }
+      const line = joinRow(cells);
+      if (line) rows.push(line);
+      if (rows.length >= MAX_ROWS) { rows.push('… (only the first ' + MAX_ROWS + ' rows are included)'); break; }
+    }
+    if (rows.length) paras.push(PAGE_BREAK, sheet.getAttribute('name') || 'Sheet', '', ...rows);
+  }
+  return { layout: 'sheet', paras };
+}
+
+/* ---------- OpenDocument (LibreOffice) ---------- */
+
+function odfInline(node, st) {
+  for (const n of node.childNodes) {
+    if (n.nodeType === 3) { st.text += n.data.replace(/\s+/g, ' '); continue; }
+    if (n.nodeType !== 1) continue;
+    if (n.namespaceURI === TEXT_NS) {
+      if (n.localName === 's') st.text += ' '.repeat(Math.min(200, +n.getAttributeNS(TEXT_NS, 'c') || 1));
+      else if (n.localName === 'tab') st.text += '\t';
+      else if (n.localName === 'line-break') st.text += '\n';
+      else if (n.localName !== 'note' && n.localName !== 'ruby-text') odfInline(n, st);
+    } else if (n.namespaceURI === DRAW_NS && n.localName !== 'a') st.frames.push(n);
+    else if (n.namespaceURI !== OFFICE_NS) odfInline(n, st);           // office: = comments
+  }
+}
+
+function odfBlocks(container, out) {
+  for (const n of container.children) odfBlock(n, out);
+}
+
+function odfBlock(n, out) {
+  const ns = n.namespaceURI, name = n.localName;
+  if (ns === TEXT_NS && (name === 'p' || name === 'h')) {
+    const st = { text: '', frames: [] };
+    odfInline(n, st);
+    if (st.text.trim()) out.push(st.text.trim());
+    st.frames.forEach(f => odfBlock(f, out));
+  } else if (ns === TEXT_NS && name === 'list') {
+    for (const item of n.children) {
+      const sub = [];
+      odfBlocks(item, sub);
+      sub.forEach((s, i) => out.push(i || s.startsWith('• ') ? s : '• ' + s));
+    }
+  } else if (ns === TABLE_NS && name === 'table') out.push(...odfRows(n));
+  else if (ns === TEXT_NS && (name === 'tracked-changes' || name.endsWith('-source'))) return;
+  else if (ns === PRES_NS && name === 'notes') return;                  // speaker notes
+  else if (ns === OFFICE_NS && (name === 'annotation' || name === 'forms')) return;
+  else odfBlocks(n, out);
+}
+
+function odfRows(table) {
+  const rows = [];
+  (function walk(node) {
+    for (const n of node.children) {
+      if (rows.length >= MAX_ROWS) return;
+      if (n.namespaceURI !== TABLE_NS) continue;
+      if (n.localName !== 'table-row') { walk(n); continue; }           // header rows, groups
+      const cells = [];
+      for (const c of n.children) {
+        if (c.localName !== 'table-cell' && c.localName !== 'covered-table-cell') continue;
+        const sub = [];
+        odfBlocks(c, sub);
+        const times = Math.min(1024, +c.getAttributeNS(TABLE_NS, 'number-columns-repeated') || 1);
+        for (let i = 0; i < times; i++) cells.push(flatCell(sub));
+      }
+      const line = joinRow(cells);
+      const times = Math.min(1000, +n.getAttributeNS(TABLE_NS, 'number-rows-repeated') || 1);
+      if (line) for (let i = 0; i < times; i++) rows.push(line);
+    }
+  })(table);
+  return rows;
+}
+
+function readOdf(xml) {
+  const body = xml && xml.getElementsByTagNameNS(OFFICE_NS, 'body')[0];
+  const main = body && body.children[0];
+  if (!main) throw new Error('This is not an OpenDocument file.');
+  if (main.localName === 'presentation' || main.localName === 'drawing') {
+    const slides = [...main.children].filter(n => n.namespaceURI === DRAW_NS && n.localName === 'page')
+      .map(page => { const lines = []; odfBlocks(page, lines); return lines; });
+    if (!slides.length) throw new Error('No pages found in this file.');
+    return { layout: 'slide', slides };
+  }
+  const paras = [];
+  if (main.localName === 'spreadsheet') {
+    for (const t of main.children) {
+      if (t.namespaceURI !== TABLE_NS || t.localName !== 'table') continue;
+      const rows = odfRows(t);
+      if (rows.length) paras.push(PAGE_BREAK, t.getAttributeNS(TABLE_NS, 'name') || 'Sheet', '', ...rows);
+    }
+    return { layout: 'sheet', paras };
+  }
+  odfBlocks(main, paras);
+  return { layout: 'page', paras };
+}
+
+/* ---------- HTML, EPUB, RTF, plain text ---------- */
+
+const HTML_BLOCK = new Set(words(`address article aside blockquote body caption center dd details dialog div dl dt
+  fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section summary table
+  tbody tfoot thead tr ul`));
+const HTML_SKIP = new Set(words('script style noscript template head title iframe object svg canvas video audio select button'));
+
+function htmlParas(root) {
+  let s = '';
+  (function walk(node, pre) {
+    for (const n of node.childNodes) {
+      if (n.nodeType === 3) { s += pre ? n.data : n.data.replace(/\s+/g, ' '); continue; }
+      if (n.nodeType !== 1 || HTML_SKIP.has(n.localName) || n.hasAttribute('hidden')) continue;
+      if (n.localName === 'br') { s += '\n'; continue; }
+      if (n.localName === 'tr') {
+        s += '\r' + joinRow([...n.children].map(c => flatCell(htmlParas(c)))) + '\r';
+        continue;
+      }
+      const block = HTML_BLOCK.has(n.localName);
+      if (block) s += '\r';
+      if (n.localName === 'li') s += '• ';
+      walk(n, pre || n.localName === 'pre');
+      if (block) s += '\r';
+    }
+  })(root, false);
+  return s.split(/\r+/).map(p => p.split('\n').map(l => l.trimEnd()).join('\n').replace(/^\n+|\s+$/g, ''))
+    .map(p => p.includes('\n') ? p : p.trim())
+    .filter(p => p.trim() && p.trim() !== '•');
+}
+// Parsed documents are inert: their scripts don't run and their images aren't fetched.
+const readHtml = bytes => htmlParas(new DOMParser().parseFromString(decodeText(bytes), 'text/html').body);
+
+async function readEpub(zip) {
+  const container = await zip.xml('META-INF/container.xml');
+  const root = container && all(container, 'rootfile')[0];
+  const opfPath = root && root.getAttribute('full-path');
+  const opf = opfPath && await zip.xml(opfPath);
+  if (!opf) throw new Error('This is not a readable EPUB book.');
+  const files = new Map(all(opf, 'item').map(i => [i.getAttribute('id'), resolvePath(dirOf(opfPath), i.getAttribute('href') || '')]));
+  const paras = [];
+  for (const ref of all(opf, 'itemref')) {                   // the book's reading order
+    const bytes = await zip.bytes(files.get(ref.getAttribute('idref')));
+    if (bytes) paras.push(PAGE_BREAK, ...readHtml(bytes));
+  }
+  return { layout: 'page', paras };
+}
+
+const RTF_SKIP = new Set(words(`fonttbl colortbl stylesheet info pict object header headerl headerr headerf footer footerl
+  footerr footerf footnote annotation fldinst themedata colorschememapping latentstyles datastore listtable
+  listoverridetable rsidtbl generator filetbl revtbl xmlnstbl nonshppict deleted`));
+const RTF_CHAR = {
+  par: '\r', sect: '\r', row: '\r', line: '\n', tab: '\t', cell: ' | ', page: PAGE_BREAK, emdash: '—', endash: '–',
+  bullet: '•', lquote: '‘', rquote: '’', ldblquote: '“', rdblquote: '”', emspace: ' ', enspace: ' '
+};
+
+function rtfParas(bytes) {
+  const src = new TextDecoder('windows-1252').decode(bytes);
+  if (!src.startsWith('{\\rtf')) throw new Error('This is not a valid RTF file.');
+  const cp = (/\\ansicpg(\d+)/.exec(src) || [])[1] || '1252';
+  const label = { 932: 'shift_jis', 936: 'gbk', 949: 'euc-kr', 950: 'big5', 10000: 'macintosh', 65001: 'utf-8' }[cp] || 'windows-' + cp;
+  let decoder;
+  try { decoder = new TextDecoder(label); } catch (e) { decoder = new TextDecoder('windows-1252'); }
+
+  const stack = [], token = /\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|\\([^a-zA-Z])|([{}])|[\r\n]+|([^\\{}\r\n]+)/g;
+  let cur = { skip: false, uc: 1 }, out = '', raw = [], ignore = 0, m;
+  const flush = () => { if (raw.length) { out += decoder.decode(new Uint8Array(raw)); raw = []; } };
+  const emit = t => { flush(); if (!cur.skip) out += t; };
+  while ((m = token.exec(src))) {
+    const [, word, arg, hex, symbol, brace, text] = m;
+    if (brace === '{') { flush(); stack.push({ ...cur }); ignore = 0; }
+    else if (brace === '}') { flush(); cur = stack.pop() || cur; ignore = 0; }
+    else if (hex) { if (ignore) ignore--; else if (!cur.skip) raw.push(parseInt(hex, 16)); }
+    else if (symbol) {
+      if (symbol === '*') cur.skip = true;
+      else if ('\\{}'.includes(symbol)) { if (ignore) ignore--; else emit(symbol); }
+      else if (symbol === '~') emit(' ');
+      else if (symbol === '_') emit('-');
+      else if (symbol === '\n' || symbol === '\r') emit('\r');
+    } else if (word) {
+      if (RTF_SKIP.has(word)) { flush(); cur.skip = true; }
+      else if (word === 'u') { emit(String.fromCharCode(+arg & 0xffff)); ignore = cur.uc; }
+      else if (word === 'uc') cur.uc = +arg || 0;
+      else if (word === 'bin') { token.lastIndex += Math.max(0, +arg || 0); }
+      else if (Object.hasOwn(RTF_CHAR, word)) emit(RTF_CHAR[word]);
+    } else if (text) {
+      const n = Math.min(ignore, text.length);
+      ignore -= n;
+      if (text.length > n) emit(text.slice(n));
+    }
+  }
+  flush();
+  return out.split(/\r|(\f)/).filter(p => p).map(p => p === PAGE_BREAK ? p : p.replace(/( \|)?\s*$/, '')).filter(p => p === PAGE_BREAK || p.trim());
+}
+
+function textParas(bytes) {
+  // Form feeds in plain text are page breaks.
+  return decodeText(bytes).replace(/\r\n?/g, '\n').replace(/\n+$/, '').split('\f')
+    .flatMap((page, i) => (i ? [PAGE_BREAK] : []).concat(page.split('\n')));
+}
+
+/* ---------- laying text out on pages (sizes in points) ---------- */
+
+const SANS = 'Helvetica, Arial, "Liberation Sans", sans-serif';
+const MONO = '"Courier New", Courier, "Liberation Mono", monospace';
+const LAYOUTS = {
+  page:  { w: 612, h: 792, margin: 60, size: 11.5, lead: 15.5, gap: true },
+  sheet: { w: 792, h: 612, margin: 40, size: 9.5,  lead: 13 },
+  slide: { w: 960, h: 540, margin: 48, size: 20,   lead: 27, gap: true },
+  mono:  { w: 612, h: 792, margin: 48, size: 9,    lead: 11.5, mono: true }
+};
+
+const expandTabs = s => s.includes('\t')
+  ? s.split('\t').reduce((a, b) => a + ' '.repeat(4 - [...a].length % 4) + b) : s;
+
+let measureCtx = null;
+
+function wrapLine(text, L) {
+  const width = L.w - 2 * L.margin, w = s => measureCtx.measureText(s).width, out = [];
+  if (w(text) <= width) return [text];
+  let line = '';
+  // Keep the spaces with the word before them, so indentation and alignment survive.
+  for (const word of text.match(/\s+|\S+\s*/g) || []) {
+    if (w((line + word).trimEnd()) <= width) { line += word; continue; }
+    if (line.trim()) { out.push(line.trimEnd()); line = ''; }
+    if (w(word.trimEnd()) <= width) { line = word; continue; }
+    for (const ch of word) {                                 // a word wider than the page
+      if (line && w(line + ch) > width) { out.push(line); line = ch; } else line += ch;
+    }
+  }
+  if (line.trim()) out.push(line.trimEnd());
+  return out;
+}
+
+function paginate(paras, layout) {
+  const L = LAYOUTS[layout], perPage = Math.floor((L.h - 2 * L.margin) / L.lead);
+  measureCtx = measureCtx || document.createElement('canvas').getContext('2d');
+  measureCtx.font = L.size + 'px ' + (L.mono ? MONO : SANS);
+  const pages = [];
+  let cur = [];
+  const flush = () => { if (cur.length) pages.push(cur); cur = []; };
+  for (const para of paras) {
+    if (para === PAGE_BREAK) { flush(); continue; }
+    if (L.gap && cur.length && cur.length < perPage) cur.push('');
+    for (const raw of para.split('\n')) {
+      const clean = expandTabs(raw).replace(/[\u0000-\u001f\u007f\u200b\ufeff]/g, '').replace(/[\u00a0\u2007\u202f]/g, ' ')
+        .replace(/[\uf000-\uf0ff]/g, '•');                  // Symbol/Wingdings bullets
+      for (const line of wrapLine(clean, L)) {
+        if (cur.length >= perPage) flush();
+        cur.push(line);
+      }
+    }
+  }
+  flush();
+  return pages;
+}
+
+const APPLE = 'This Apple file has no built-in preview. Export it as PDF from Pages, Keynote or Numbers.';
+
+// Turn a document into laid-out pages (or, for Apple files, its embedded preview).
+async function readDocument(item) {
+  const b = item.bytes;
+  let r;
+  switch (item.format) {
+    case 'legacy': throw new Error('Old Office format — save it as ' +
+      (/^x/i.test(extOf(item.name)) ? 'XLSX' : /^p/i.test(extOf(item.name)) ? 'PPTX' : extOf(item.name) === 'dot' ? 'DOTX' : 'DOCX') + ' or PDF first.');
+    case 'docx': r = await readDocx(openZip(b)); break;
+    case 'pptx': r = await readPptx(openZip(b)); break;
+    case 'xlsx': r = await readXlsx(openZip(b)); break;
+    case 'odf':  r = readOdf(await openZip(b).xml('content.xml')); break;
+    case 'fodf': r = readOdf(parseXml(b, item.name)); break;
+    case 'epub': r = await readEpub(openZip(b)); break;
+    case 'rtf':  r = { layout: 'page', paras: rtfParas(b) }; break;
+    case 'html': r = { layout: 'page', paras: readHtml(b) }; break;
+    case 'iwork': {
+      const zip = openZip(b);
+      const pdf = zip.names.find(n => /(^|\/)QuickLook\/Preview\.pdf$/i.test(n));
+      const jpg = zip.names.find(n => /(^|\/)preview\.jpg$/i.test(n)) || zip.names.find(n => /(^|\/)QuickLook\/Thumbnail\.jpg$/i.test(n));
+      if (!pdf && !jpg) throw new Error(APPLE);
+      item.bytes = await zip.bytes(pdf || jpg);
+      item.kind = pdf ? 'pdf' : 'image';
+      item.note = pdf ? 'built-in preview' : 'first-page preview only';
+      return;
+    }
+    default: {
+      if (b.subarray(0, 4096).includes(0) && !(b[0] === 0xff && b[1] === 0xfe) && !(b[0] === 0xfe && b[1] === 0xff))
+        throw new Error('This looks like a binary file, not text.');
+      r = { layout: 'mono', paras: textParas(b) };
+    }
+  }
+  item.layout = r.layout;
+  item.textPages = r.slides
+    ? r.slides.flatMap(lines => { const p = paginate(lines, r.layout); return p.length ? p : [[]]; })
+    : paginate(r.paras, r.layout);
+  if (!item.textPages.some(p => p.some(l => l.trim()))) throw new Error('No readable text found in this file.');
+  item.pageCount = item.textPages.length;
+}
+
+// Real, searchable text when the built-in PDF fonts cover it; a picture of the page otherwise
+// (Chinese, Arabic, emoji…), because those fonts only include Western characters.
+async function addTextPage(out, fonts, lines, layout) {
+  const L = LAYOUTS[layout], page = out.addPage([L.w, L.h]);
+  const key = L.mono ? 'Courier' : 'Helvetica';
+  const font = fonts[key] || (fonts[key] = await out.embedFont(StandardFonts[key]));
+  try {
+    lines.forEach(l => font.encodeText(l));
+  } catch (e) {
+    const scale = 2, cv = document.createElement('canvas');
+    cv.width = L.w * scale; cv.height = L.h * scale;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+    ctx.scale(scale, scale);
+    ctx.fillStyle = '#171717'; ctx.font = L.size + 'px ' + (L.mono ? MONO : SANS);
+    lines.forEach((l, i) => ctx.fillText(l, L.margin, L.margin + L.size + i * L.lead));
+    page.drawImage(await out.embedPng(await canvasBytes(cv, 'image/png')), { x: 0, y: 0, width: L.w, height: L.h });
+    return;
+  }
+  lines.forEach((l, i) => {
+    if (l.trim()) page.drawText(l, { x: L.margin, y: L.h - L.margin - L.size - i * L.lead, size: L.size, font, color: rgb(.09, .09, .09) });
+  });
 }
 
 /* ---------- loading ---------- */
 
+const LIB_MISSING = 'The PDF library did not load, so files can\'t be combined. Keep pdf-lib.min.js next to this page, or check your connection and reload.';
+const plural = (n, word) => n + ' ' + word + (n === 1 ? '' : 's');
+
+async function readPdf(item) {
+  const doc = await PDFDocument.load(item.bytes, { ignoreEncryption: true });
+  item.pageCount = doc.getPageCount();
+  if (!item.pageCount) throw new Error('No pages found.');
+}
+
 async function addFiles(fileList) {
-  const all = [...fileList];
-  const files = all.filter(f => f.type === 'application/pdf' || /\.pdf$/i.test(f.name));
-  const skipped = all.length - files.length;
+  if (!PDFDocument) { say(LIB_MISSING, 'err'); return; }
+  const picked = [...fileList], skipped = [];
+  const files = picked.filter(f => classify(f) || (skipped.push(f.name), false));
+  const skipNote = skipped.length
+    ? 'Skipped ' + plural(skipped.length, 'unsupported file') + ': ' + skipped.slice(0, 3).join(', ') + (skipped.length > 3 ? '…' : '') + '.' : '';
+  if (!files.length) { say(skipNote, skipNote ? 'err' : ''); return; }
 
-  if (!files.length) {
-    say(skipped ? 'Those files are not PDFs.' : '', skipped ? 'err' : '');
-    return;
-  }
+  say('Reading ' + plural(files.length, 'file') + '…');
+  // List them all up front so they keep the order they were chosen in.
+  const added = files.map(file => {
+    const { kind, format } = classify(file);
+    return { file, item: {
+      id: nextId++, kind, format, name: file.name, size: file.size, mime: file.type || '', w: 0, h: 0, orient: 1,
+      bytes: null, pageCount: 0, error: null, range: '', note: '', layout: '', textPages: null, loading: true
+    } };
+  });
+  items.push(...added.map(a => a.item));
+  render();
 
-  say('Reading ' + files.length + ' file' + (files.length === 1 ? '' : 's') + '…');
-
-  for (const file of files) {
-    const item = {
-      id: nextId++, name: file.name, size: file.size,
-      bytes: null, pageCount: 0, error: null, range: ''
-    };
+  for (const { file, item } of added) {
     try {
       item.bytes = new Uint8Array(await file.arrayBuffer());
-      const doc = await PDFDocument.load(item.bytes, { ignoreEncryption: true });
-      item.pageCount = doc.getPageCount();
-      if (item.pageCount === 0) item.error = 'No pages found.';
+      if (item.kind === 'document') await readDocument(item);
+      if (item.kind === 'pdf') await readPdf(item);
+      if (item.kind === 'image') await readImageMeta(item);
     } catch (e) {
-      item.error = 'Could not read this PDF (damaged or encrypted).';
+      item.error = item.kind === 'pdf' ? 'Could not read this PDF (damaged or encrypted).'
+        : (e && e.message) || 'Could not read this file.';
     }
-    items.push(item);
+    item.loading = false;
     render();
   }
-
-  say(skipped ? skipped + ' non-PDF file' + (skipped === 1 ? '' : 's') + ' skipped.' : '',
-      skipped ? 'err' : '');
+  say(skipNote, skipNote ? 'err' : '');
 }
 
 /* ---------- merging ---------- */
 
+function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob), a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
 async function combine() {
-  const usable = items.filter(it => !it.error);
+  const usable = items.filter(it => !it.error && !it.loading);
   if (!usable.length) return;
 
-  mergeBtn.disabled = true;
+  merging = true;
+  updateBar();
   say('Combining…');
 
   try {
-    const out = await PDFDocument.create();
+    const out = await PDFDocument.create(), fonts = {}, failed = [];
 
     for (const it of usable) {
-      const indices = parseRange(it.range, it.pageCount);
-      if (!indices) throw new Error('Invalid page range for "' + it.name + '".');
-      const src = await PDFDocument.load(it.bytes, { ignoreEncryption: true });
-      const copied = await out.copyPages(src, indices);
-      copied.forEach(p => out.addPage(p));
+      // One bad file is reported and left out; it no longer stops the rest.
+      try {
+        if (it.kind === 'image') {
+          const img = await embedImage(out, it);
+          const [pw, ph] = pageBox(it.w, it.h);
+          out.addPage([pw, ph]).drawImage(img, { x: 0, y: 0, width: pw, height: ph });
+          continue;
+        }
+        const indices = parseRange(it.range, it.pageCount);
+        if (!indices) throw new Error('Invalid page range.');
+        if (it.kind === 'document') {
+          for (const i of indices) await addTextPage(out, fonts, it.textPages[i], it.layout);
+          continue;
+        }
+        const src = await PDFDocument.load(it.bytes, { ignoreEncryption: true });
+        (await out.copyPages(src, indices)).forEach(p => out.addPage(p));
+      } catch (e) {
+        it.error = 'Could not be added: ' + ((e && e.message) || 'unknown problem');
+        failed.push(it.name);
+      }
     }
 
+    const left = failed.length ? ' Left out: ' + failed.join(', ') + '.' : '';
+    if (failed.length) render();
+    if (!out.getPageCount()) throw new Error('nothing could be combined.' + left);
+
     out.setTitle('Combined PDF');
-    out.setProducer('PDF Combiner');
+    out.setProducer('PDF, Image & Document Combiner');
     out.setCreationDate(new Date());
 
     const blob = new Blob([await out.save()], { type: 'application/pdf' });
-    const url = URL.createObjectURL(blob);
-
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'combined.pdf';
-    document.body.append(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 10000);
-
-    say('Done — ' + out.getPageCount() + ' pages, ' + fmtSize(blob.size) +
-        '. Saved as combined.pdf.', 'ok');
+    saveBlob(blob, 'combined.pdf');
+    say('Done — ' + plural(out.getPageCount(), 'page') + ', ' + fmtSize(blob.size) + '. Saved as combined.pdf.' + left,
+        failed.length ? 'err' : 'ok');
   } catch (e) {
     say('Failed: ' + (e.message || e), 'err');
   } finally {
+    merging = false;
     updateBar();
+  }
+}
+
+/* ---------- standalone download ---------- */
+
+const standaloneBtn = document.getElementById('standalone');
+
+function buildStandaloneHtml(source, library) {
+  const start = '<!-- PDF_LIB_EXTERNAL_START -->';
+  const end = '<!-- PDF_LIB_EXTERNAL_END -->';
+  const from = source.indexOf(start), to = source.indexOf(end, from);
+  if (from < 0 || to < 0) throw new Error('Could not find the PDF library placeholder.');
+  const safeLibrary = library.replace(new RegExp('<' + '/script', 'gi'), '<' + '\\/' + 'script');
+  const embedded = start + '\n<script id="embedded-pdf-lib">' + safeLibrary + '<' + '/script>\n';
+  return source.slice(0, from) + embedded + source.slice(to);
+}
+
+async function fetchLibrary() {
+  for (const url of [new URL('pdf-lib.min.js', location.href).href, PDF_LIB_CDN]) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) return await r.text();
+    } catch (e) { /* try the next one */ }
+  }
+  throw new Error('the PDF library could not be read. Connect to the internet, or use the published app.');
+}
+
+async function downloadStandalone() {
+  standaloneBtn.disabled = true;
+  say('Preparing standalone HTML…');
+  try {
+    const embedded = document.getElementById('embedded-pdf-lib');
+    const library = embedded ? embedded.textContent : await fetchLibrary();
+    // Export a clean copy: no file names, messages, or leftover library tags from this session.
+    const copy = document.documentElement.cloneNode(true);
+    copy.querySelector('#list').textContent = '';
+    copy.querySelector('#count').textContent = 'No files yet';
+    const st = copy.querySelector('#status');
+    st.textContent = ''; st.removeAttribute('class');
+    copy.querySelector('#drop').classList.remove('over');
+    copy.querySelector('#standalone').disabled = false;
+    copy.querySelectorAll('script[src^="https:"]').forEach(s => s.remove());
+    const html = buildStandaloneHtml('<!doctype html>\n' + copy.outerHTML, library);
+    saveBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), 'pdf-image-document-combiner.html');
+    say('Standalone HTML downloaded. Save it anywhere and open it in a modern browser.', 'ok');
+  } catch (e) {
+    say('Could not create standalone HTML: ' + (e.message || e), 'err');
+  } finally {
+    standaloneBtn.disabled = false;
   }
 }
 
 /* ---------- events ---------- */
 
+standaloneBtn.addEventListener('click', downloadStandalone);
 dropEl.addEventListener('click', () => picker.click());
 dropEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); picker.click(); }
@@ -367,7 +1363,7 @@ dropEl.addEventListener('drop', e => {
   if (e.dataTransfer && e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
 });
 
-// keep the browser from navigating away when a PDF lands outside the drop zone
+// keep the browser from navigating away when a file lands outside the drop zone
 window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', e => e.preventDefault());
 
@@ -426,6 +1422,8 @@ listEl.addEventListener('dragend', () => {
   clearMarks();
 });
 
+picker.accept = ['application/pdf', 'image/*', 'text/*', ...Object.keys(EXT).map(e => '.' + e)].join(',');
+if (!PDFDocument) say(LIB_MISSING, 'err');
 render();
 </script>
 </body>
