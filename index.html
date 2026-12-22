@@ -49,6 +49,21 @@
   #drop span{color:var(--muted);font-size:13px}
   input[type=file]{display:none}
 
+  #webform{display:flex;gap:8px;margin-top:10px}
+  #url{
+    flex:1;min-width:0;padding:8px 12px;border:1px solid var(--line);border-radius:8px;
+    background:var(--panel);color:var(--ink);font:inherit;font-size:14px;
+  }
+  #webhelp{margin-top:8px;color:var(--muted);font-size:13px}
+  #webhelp summary{cursor:pointer}
+  #webhelp p{margin:8px 0 4px}
+  #webhelp ul{display:block;list-style:disc;padding-left:20px}
+  #webhelp li{display:list-item;background:none;border:0;border-radius:0;padding:3px 0}
+  .bookmark{
+    display:inline-block;padding:1px 10px;border:1px solid var(--accent);border-radius:7px;
+    color:var(--accent);text-decoration:none;cursor:grab;
+  }
+
   .bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:18px 0 10px}
   .bar .count{color:var(--muted);font-size:13px;margin-right:auto}
 
@@ -101,13 +116,29 @@
 <body>
 <div class="wrap">
   <h1>PDF, Image &amp; Document Combiner</h1>
-  <p class="sub">Combine PDFs, images, and documents on your device. Files are processed locally and never uploaded.</p>
+  <p class="sub">Combine PDFs, images, and documents on your device. Your files are processed locally and never uploaded.</p>
 
   <div id="drop" tabindex="0" role="button" aria-label="Choose PDF, image, or document files">
     <strong>Drop PDFs, images, or documents here</strong>
-    <span>or click to choose — PDF, images, Word, PowerPoint, Excel, LibreOffice, EPUB, RTF, HTML, text and code</span>
+    <span>or click to choose — PDF, images, Word, PowerPoint, Excel, LibreOffice, EPUB, RTF, web pages, text and code</span>
   </div>
   <input id="picker" type="file" multiple>
+
+  <form id="webform">
+    <input id="url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+      placeholder="or paste a web page address: https://…" aria-label="Web page address">
+    <button id="addurl">Add web page</button>
+  </form>
+  <details id="webhelp">
+    <summary>If a website can't be added</summary>
+    <p>Most websites don't let other pages download them. Save the page yourself, then drop the file above:</p>
+    <ul>
+      <li><strong>Chrome or Edge:</strong> open the page, press Ctrl+S (⌘S on a Mac) and choose <em>Webpage, Single File</em>.
+        This keeps the most pictures.</li>
+      <li><strong>Other computer browsers:</strong> drag this button to your bookmarks bar, then click it on the page you want:
+        <a id="savepage" class="bookmark">Save page</a></li>
+    </ul>
+  </details>
 
   <div class="bar">
     <span class="count" id="count">No files yet</span>
@@ -122,8 +153,8 @@
 
   <p class="note">
     Page column: leave blank for all pages, or enter ranges like <code>1-3, 7, 10-</code>.
-    Each image becomes one page. Documents are converted from their text only: pictures, charts and
-    original formatting are not kept, so export to PDF first if the look matters.
+    Each image becomes one page. EPUB books and web pages keep their headings, links and pictures; other
+    documents are converted from their text only, so export them to PDF first if the look matters.
     Drag rows (or use the arrow buttons) to set the order. If a password-protected file fails,
     remove its protection first.
   </p>
@@ -140,6 +171,8 @@ const countEl  = document.getElementById('count');
 const mergeBtn = document.getElementById('merge');
 const clearBtn = document.getElementById('clear');
 const sortBtn  = document.getElementById('sort');
+const urlEl    = document.getElementById('url');
+const urlBtn   = document.getElementById('addurl');
 
 let items = [];        // see addFiles() for the fields
 let merging = false;
@@ -252,6 +285,9 @@ function render() {
       });
       li.append(pages);
     }
+
+    if (it.web && !it.loading) li.append(iconBtn('⤓', 'Save this page as an HTML file', false,
+      () => saveBlob(new Blob([it.bytes], { type: 'text/html' }), it.name)));
 
     li.append(
       iconBtn('↑', 'Move up',   i === 0,                () => move(i, i - 1)),
@@ -523,6 +559,7 @@ addExt('fodt fodp fods fodg', 'document', 'fodf');
 addExt('epub', 'document');
 addExt('rtf', 'document');
 addExt('html htm xhtml', 'document', 'html');
+addExt('mhtml mht', 'document', 'mhtml');
 addExt('pages key numbers', 'document', 'iwork');
 addExt('doc dot xls xlt ppt pps pot', 'document', 'legacy');
 addExt(`txt text md markdown rst log csv tsv json jsonl ndjson geojson xml xsd xsl yaml yml toml ini cfg conf
@@ -994,10 +1031,10 @@ function readPicture(n, path) {
   const local = src => /^data:/i.test(src) ? src : /^([a-z][a-z0-9+.-]*:|\/\/)/i.test(src) ? '' : resolvePath(dirOf(path), src);
   const alt = (n.getAttribute('alt') || n.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
   const style = n.getAttribute('style') || '';
-  if (/display\s*:\s*none/i.test(style)) return null;
   const size = name => ((new RegExp('(?:^|[;\\s])' + name + '\\s*:\\s*([^;]+)', 'i').exec(style) || [])[1] || n.getAttribute(name) || '').trim();
 
   if (n.localName === 'svg') {
+    if (n.getAttribute('aria-hidden') === 'true') return null;                // a decorative icon
     const inner = all(n, 'image')[0];                        // usually just a wrapper around a cover picture
     if (inner) {
       const href = inner.getAttribute('href') || inner.getAttributeNS(XLINK_NS, 'href') || inner.getAttribute('xlink:href');
@@ -1075,7 +1112,7 @@ function htmlBlocks(root, path) {
     let number = +node.getAttribute('start') || 1;
     for (const n of node.childNodes) {
       if (n.nodeType === 3 || n.nodeType === 4) { addText(n.data, ctx); continue; }
-      if (n.nodeType !== 1 || n.hasAttribute('hidden')) continue;
+      if (n.nodeType !== 1 || n.hasAttribute('hidden') || /display\s*:\s*none/i.test(n.getAttribute('style') || '')) continue;
       const tag = n.localName, c = { ...ctx };
       if (tag === 'img' || tag === 'svg' || tag === 'object') {
         const pic = readPicture(n, path);
@@ -1083,7 +1120,8 @@ function htmlBlocks(root, path) {
         if (pic) { startContent(); cur.runs.push({ ...pic, link: ctx.link }); }
         continue;
       }
-      if (HTML_SKIP.has(tag)) continue;
+      // Some sites make words inside code samples into buttons, with explanations on hover.
+      if (HTML_SKIP.has(tag) && !(tag === 'button' && ctx.mono)) continue;
       if (tag === 'br') { cur.runs.push({ text: ctx.cell ? ' ' : '\n' }); continue; }
 
       const block = HTML_BLOCK.has(tag) || tag === 'tr';
@@ -1143,11 +1181,95 @@ function headingOutline(blocks) {
 }
 
 // Parsed documents are inert: their scripts don't run and their images aren't fetched.
-// A web page saved on its own can only bring pictures that are written into the file.
-async function readHtml(bytes) {
-  const blocks = htmlBlocks(new DOMParser().parseFromString(decodeText(bytes), 'text/html').body, 'page');
-  const pictures = await loadPictures(blocks, () => null);
-  return { blocks, pictures, outline: headingOutline(blocks) };
+// The part of a web page worth keeping: its main content, if marked, without menus and footers.
+function mainContent(doc) {
+  const long = n => n.textContent.replace(/\s+/g, ' ').length > 400;
+  for (const selector of ['main, [role="main"]', 'article']) {
+    const found = [...doc.querySelectorAll(selector)].filter(n => !n.closest('[hidden]') && long(n));
+    if (found.length === 1) return found[0];
+  }
+  return doc.body;
+}
+
+// Without a file getter, only pictures written into the page itself can be used.
+async function readHtml(doc, fromWeb, getFile) {
+  const root = fromWeb ? mainContent(doc) : doc.body, blocks = htmlBlocks(root, 'page');
+  if (fromWeb && doc.title.trim() && !blocks.some(b => b.level === 1 && plainText(b)))
+    blocks.unshift({ runs: [{ text: doc.title.replace(/\s+/g, ' ').trim(), b: true }], level: 1, indent: 0 });
+  const pictures = await loadPictures(blocks, getFile || (() => null));
+  return { blocks, pictures, title: doc.title.trim(), outline: headingOutline(blocks) };
+}
+
+function readHtmlFile(bytes) {
+  const doc = new DOMParser().parseFromString(decodeText(bytes), 'text/html');
+  return readHtml(doc, !!doc.querySelector('meta[name="saved-from"]'));
+}
+
+// MHTML: a page and its pictures saved as one e-mail-like file ("Webpage, Single File").
+function readMhtml(bytes) {
+  const src = new TextDecoder('windows-1252').decode(bytes), raw = bytes;
+  // windows-1252 decoding keeps one character per byte, so positions in src match the bytes.
+  const headersAt = from => {
+    const end = /\r?\n\r?\n/g;
+    end.lastIndex = from;
+    const m = end.exec(src);
+    if (!m) return null;
+    const get = {};
+    for (const line of src.slice(from, m.index).replace(/\r?\n[ \t]+/g, ' ').split(/\r?\n/)) {
+      const i = line.indexOf(':');
+      if (i > 0) get[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+    }
+    return { get, body: end.lastIndex };
+  };
+  const decode = (from, to, encoding) => {
+    if (/base64/i.test(encoding)) return Uint8Array.from(atob(src.slice(from, to).replace(/[^A-Za-z0-9+/=]/g, '')), c => c.charCodeAt(0));
+    if (!/quoted-printable/i.test(encoding)) return raw.subarray(from, to);
+    const out = new Uint8Array(to - from);
+    let n = 0;
+    for (let i = from; i < to; i++) {
+      if (raw[i] !== 61) { out[n++] = raw[i]; continue; }    // "=XX" is a byte, "=" at a line end joins lines
+      const hex = src.substr(i + 1, 2);
+      if (/^[0-9a-f]{2}$/i.test(hex)) { out[n++] = parseInt(hex, 16); i += 2; }
+      else if (src[i + 1] === '\r') i += 2;
+      else if (src[i + 1] === '\n') i++;
+    }
+    return out.subarray(0, n);
+  };
+
+  const top = headersAt(0), boundary = top && /boundary="?([^";]+)"?/i.exec(top.get['content-type'] || '');
+  if (!boundary) throw new Error('This is not a readable MHTML page.');
+  const mark = '\n--' + boundary[1], parts = new Map();
+  let page = null;
+  for (let at = src.indexOf(mark, top.body - 2); at >= 0;) {
+    const start = src.indexOf('\n', at + 1) + 1, next = src.indexOf(mark, start - 1);
+    const h = start && next >= 0 && headersAt(start);
+    if (h && h.body <= next) {
+      const mime = (h.get['content-type'] || '').split(';')[0].trim().toLowerCase(), url = h.get['content-location'] || '';
+      const part = { mime, url, read: () => decode(h.body, src[next - 1] === '\r' ? next - 1 : next, h.get['content-transfer-encoding'] || '') };
+      if (!page && /html/.test(mime)) page = part;
+      if (url) parts.set(url, part);
+      if (h.get['content-id']) parts.set('cid:' + h.get['content-id'].replace(/^<|>$/g, ''), part);
+    }
+    at = next;
+  }
+  if (!page) throw new Error('No web page found in this file.');
+
+  const doc = new DOMParser().parseFromString(decodeText(page.read()), 'text/html');
+  const base = doc.querySelector('base[href]'), here = page.url.replace(/#.*$/, ''), files = new Map();
+  const absolute = v => { try { return new URL(v, base ? base.getAttribute('href') : page.url).href; } catch (e) { return v; } };
+  for (const n of doc.querySelectorAll('img')) {
+    const set = (n.getAttribute('srcset') || '').split(/,\s+/).map(s => s.trim().split(/\s+/)[0]);
+    const part = [n.getAttribute('src'), ...set].filter(Boolean).map(s => parts.get(s) || parts.get(absolute(s))).find(Boolean);
+    if (!part) continue;
+    const name = 'part-' + files.size;
+    files.set(name, part);
+    n.setAttribute('src', name);
+  }
+  for (const n of doc.querySelectorAll('a[href]')) {
+    const full = absolute(n.getAttribute('href'));
+    n.setAttribute('href', here && full.startsWith(here + '#') ? full.slice(here.length) : full);
+  }
+  return readHtml(doc, true, name => files.has(name) ? { bytes: files.get(name).read(), mime: files.get(name).mime } : null);
 }
 
 // EPUB pages are XHTML; read them as such, or as ordinary HTML if they are malformed.
@@ -1536,7 +1658,8 @@ async function readDocument(item) {
     case 'fodf': r = readOdf(parseXml(b, item.name)); break;
     case 'epub': r = await readEpub(openZip(b)); break;
     case 'rtf':  r = { layout: 'page', paras: rtfParas(b) }; break;
-    case 'html': r = await readHtml(b); break;
+    case 'html': r = await readHtmlFile(b); break;
+    case 'mhtml': r = await readMhtml(b); break;
     case 'iwork': {
       const zip = openZip(b);
       const pdf = zip.names.find(n => /(^|\/)QuickLook\/Preview\.pdf$/i.test(n));
@@ -1702,7 +1825,7 @@ async function addFiles(fileList) {
     return { file, item: {
       id: nextId++, kind, format, name: file.name, size: file.size, mime: file.type || '', w: 0, h: 0, orient: 1,
       bytes: null, pageCount: 0, error: null, range: '', note: '', layout: '', textPages: null,
-      anchors: null, outline: [], title: '', pictures: 0, loading: true
+      anchors: null, outline: [], title: '', pictures: 0, web: !!file.fromWeb, loading: true
     } };
   });
   items.push(...added.map(a => a.item));
@@ -1722,6 +1845,141 @@ async function addFiles(fileList) {
     render();
   }
   say(skipNote, skipNote ? 'err' : '');
+}
+
+/* ---------- web pages ---------- */
+
+// Turn a page into one HTML file: pictures embedded, links made absolute, scripts removed.
+// This also runs on other websites, as the "Save page" bookmark, so it can't use anything outside itself.
+async function makePortable(doc, url) {
+  const baseTag = doc.querySelector('base[href]');
+  const base = new URL(baseTag ? baseTag.getAttribute('href') : url, url).href, here = url.replace(/#.*$/, '');
+  const absolute = v => { try { return new URL(v, base).href; } catch (e) { return ''; } };
+  const root = doc.documentElement.cloneNode(true);
+  const each = (selector, fn) => root.querySelectorAll(selector).forEach(fn);
+
+  if (doc.defaultView) {
+    const copies = root.querySelectorAll('*');
+    doc.documentElement.querySelectorAll('*').forEach((n, i) => {
+      if (n.localName === 'img' && n.currentSrc) copies[i].setAttribute('src', n.currentSrc);
+      if (n.closest('body') && !/^(script|style|template|noscript|source)$/.test(n.localName) &&
+          getComputedStyle(n).display === 'none') copies[i].setAttribute('hidden', '');
+    });
+  }
+
+  const pictures = new Map();
+  each('img', n => {
+    const source = n.parentNode.localName === 'picture' && n.parentNode.querySelector('source[srcset]');
+    const set = n.getAttribute('srcset') || n.getAttribute('data-srcset') || (source ? source.getAttribute('srcset') : '');
+    const later = n.getAttribute('data-src') || n.getAttribute('data-original') || n.getAttribute('data-lazy-src') || set.trim().split(/\s+/)[0];
+    const src = n.getAttribute('src') || '';
+    const use = later && (!src || (src.startsWith('data:') && !doc.defaultView)) ? later : src;
+    if (!use || use.startsWith('data:')) return;
+    const full = absolute(use);
+    n.setAttribute('src', full);
+    if (/^(https?|blob):/.test(full)) pictures.set(full, (pictures.get(full) || []).concat(n));
+  });
+  each('img', n => ['srcset', 'sizes', 'loading', 'data-src', 'data-srcset'].forEach(a => n.removeAttribute(a)));
+  each('script, base, iframe, source, meta[http-equiv], meta[charset], link[rel~="preload"], link[rel~="modulepreload"]', n => n.remove());
+  each('*', n => [...n.attributes].forEach(a => { if (/^on/i.test(a.name)) n.removeAttribute(a.name); }));
+  each('link[href]', n => n.setAttribute('href', absolute(n.getAttribute('href'))));
+  each('a[href], area[href]', n => {
+    const full = absolute(n.getAttribute('href'));
+    if (/^javascript:/i.test(full)) n.removeAttribute('href');
+    else n.setAttribute('href', full.startsWith(here + '#') ? full.slice(here.length) : full);
+  });
+
+  await Promise.all([...pictures].map(async ([src, nodes]) => {
+    try {
+      const r = await fetch(src, { signal: AbortSignal.timeout(15000) }), blob = await r.blob();
+      if (!r.ok || !blob.type.startsWith('image/')) return;
+      const data = await new Promise((ok, no) => {
+        const reader = new FileReader();
+        reader.onload = () => ok(reader.result);
+        reader.onerror = no;
+        reader.readAsDataURL(blob);
+      });
+      nodes.forEach(n => n.setAttribute('src', data));
+    } catch (e) { return; }
+  }));
+
+  const head = root.querySelector('head') || root, from = doc.createElement('meta'), charset = doc.createElement('meta');
+  from.setAttribute('name', 'saved-from');
+  from.setAttribute('content', url);
+  charset.setAttribute('charset', 'utf-8');
+  head.prepend(charset, from);
+  return '<!doctype html>\n' + root.outerHTML;
+}
+
+const pageFileName = (title, url) =>
+  ((title || '').replace(/[\\/:*?"<>|\u0000-\u001f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80) || new URL(url).hostname) + '.html';
+
+// The bookmark: run on any page, it downloads that page as one HTML file.
+const saveBookmark = 'javascript:' + encodeURIComponent('(async()=>{const makePortable=' + makePortable + ';const pageFileName=' + pageFileName +
+  ';try{const h=await makePortable(document,location.href),a=document.createElement("a");' +
+  'a.href=URL.createObjectURL(new Blob([h],{type:"text/html"}));a.download=pageFileName(document.title,location.href);' +
+  'document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),10000)}' +
+  'catch(e){alert("Could not save this page: "+e.message)}})();');
+
+class PageBlocked extends Error {}
+
+async function fetchPage(address) {
+  let url;
+  try { url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(address) ? address : 'https://' + address); }
+  catch (e) { throw new Error('"' + address + '" is not a web address.'); }
+  if (!/^https?:$/.test(url.protocol)) throw new Error('Only http and https addresses can be added.');
+  if (location.protocol === 'https:' && url.protocol === 'http:') url.protocol = 'https:';   // browsers refuse http here
+
+  let r, bytes;
+  try {
+    r = await fetch(url.href, { credentials: 'omit', signal: AbortSignal.timeout(30000) });
+    if (r.ok) bytes = new Uint8Array(await r.arrayBuffer());
+  } catch (e) {
+    if (e.name === 'TimeoutError') throw new Error(url.hostname + ' took too long to answer.');
+    if (!navigator.onLine) throw new Error('You appear to be offline.');
+    throw new PageBlocked(url.hostname);
+  }
+  if (!r.ok) throw new Error(url.hostname + ' answered with error ' + r.status + (r.status === 404 ? ' (page not found).' : '.'));
+
+  const type = (r.headers.get('content-type') || '').toLowerCase(), final = r.url || url.href;
+  if (type && !/html/.test(type) && !/\.x?html?$/i.test(new URL(final).pathname)) {                          // a direct link to a PDF, picture or document
+    let name = new URL(final).pathname.split('/').pop() || url.hostname;
+    try { name = decodeURIComponent(name); } catch (e) { /* keep as written */ }
+    return new File([bytes], name, { type: type.split(';')[0].trim() });
+  }
+  const charset = (/charset=["']?([\w-]+)/.exec(type) ||
+    /<meta[^>]+charset=["']?([\w-]+)/i.exec(new TextDecoder('windows-1252').decode(bytes.subarray(0, 2048))) || [])[1];
+  let text;
+  try { text = new TextDecoder(charset, { fatal: true }).decode(bytes); } catch (e) { text = decodeText(bytes); }
+  const doc = new DOMParser().parseFromString(text, 'text/html');
+  const file = new File([await makePortable(doc, final)], pageFileName(doc.title, final), { type: 'text/html' });
+  file.fromWeb = true;
+  return file;
+}
+
+async function addPages(text) {
+  const addresses = [...new Set(text.trim().split(/\s+/).filter(Boolean))];
+  if (!addresses.length) return;
+  if (!PDFDocument) { say(LIB_MISSING, 'err'); return; }
+  urlBtn.disabled = true;
+  say('Downloading ' + plural(addresses.length, 'page') + '…');
+  const files = [], problems = [], blocked = [], failed = [];
+  for (const address of addresses) {
+    try { files.push(await fetchPage(address)); }
+    catch (e) {
+      failed.push(address);
+      if (e instanceof PageBlocked) blocked.push(e.message); else problems.push(e.message);
+    }
+  }
+  if (files.length) await addFiles(files);
+  if (blocked.length) {
+    problems.push([...new Set(blocked)].join(', ') + ' could not be read. Most websites don\'t allow other pages to download them — ' +
+      'use one of the two ways shown under the address box.');
+    document.getElementById('webhelp').open = true;
+  }
+  if (problems.length) say(problems.join(' '), 'err');
+  urlEl.value = failed.join(' ');                            // keep only what still needs attention
+  urlBtn.disabled = false;
 }
 
 /* ---------- merging ---------- */
@@ -1761,7 +2019,8 @@ async function combine() {
         if (it.kind === 'document') {
           const first = out.getPageCount(), marks = await addDocument(out, fonts, it, indices);
           // With other files in the mix, group each document's bookmarks under its title.
-          if (marks.length && usable.length > 1)
+          const named = marks.length === 1 && marks[0].title === (it.title || it.name).replace(/\s+/g, ' ');
+          if (marks.length && usable.length > 1 && !named)
             bookmarks.push({ title: it.title || it.name, children: marks,
               dest: out.context.obj([out.getPage(first).ref, 'XYZ', null, out.getPage(first).getHeight(), null]) });
           else bookmarks.push(...marks);
@@ -1834,6 +2093,7 @@ async function downloadStandalone() {
     st.textContent = ''; st.removeAttribute('class');
     copy.querySelector('#drop').classList.remove('over');
     copy.querySelector('#standalone').disabled = false;
+    copy.querySelector('#webhelp').removeAttribute('open');
     copy.querySelectorAll('script[src^="https:"]').forEach(s => s.remove());
     const html = buildStandaloneHtml('<!doctype html>\n' + copy.outerHTML, library);
     saveBlob(new Blob([html], { type: 'text/html;charset=utf-8' }), 'pdf-image-document-combiner.html');
@@ -1848,6 +2108,10 @@ async function downloadStandalone() {
 /* ---------- events ---------- */
 
 standaloneBtn.addEventListener('click', downloadStandalone);
+document.getElementById('webform').addEventListener('submit', e => { e.preventDefault(); addPages(urlEl.value); });
+const bookmarkEl = document.getElementById('savepage');
+bookmarkEl.href = saveBookmark;
+bookmarkEl.addEventListener('click', e => { e.preventDefault(); say('Drag "Save page" to your bookmarks bar, then click it on the page you want to save.'); });
 dropEl.addEventListener('click', () => picker.click());
 dropEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); picker.click(); }

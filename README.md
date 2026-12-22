@@ -23,7 +23,7 @@ Open the app at https://vlageez.github.io/simple-pdf-combiner/, or open `index.h
 | Excel | XLSX, XLSM, XLTX, XLTM | Cell values, each visible sheet starting on a new page |
 | LibreOffice | ODT, ODP, ODS, ODG, their templates, and flat FODT/FODP/FODS/FODG | Text |
 | Apple | Pages, Keynote, Numbers | The preview stored in the file: a full PDF in older files, often only a first-page picture in newer ones |
-| Books and web pages | EPUB, HTML | Text with headings, bold and italics, lists, pictures, and working links; EPUB also keeps its cover and table of contents |
+| Books and web pages | EPUB, HTML, MHTML ("Webpage, Single File"), or a web address | Text with headings, bold and italics, lists, pictures, and working links; EPUB also keeps its cover and table of contents |
 | Rich text | RTF | Text |
 | Plain text | TXT, Markdown, CSV, JSON, XML, YAML, logs, subtitles, and most source code | Text in a fixed-width font |
 
@@ -42,8 +42,19 @@ The text stays searchable and selectable. Pages with characters outside the stan
 - **Table of contents:** an EPUB's contents list becomes the PDF's bookmarks panel. If the book has no contents page of its own, a linked one is added at the start. Without a contents list, bookmarks are made from the headings.
 - **Cover:** an EPUB's cover fills the first page.
 - **Pictures** appear where they are in the book, shrunk to fit the page if needed. A picture that can't be read is replaced by its description in brackets, and the file's row says how many are missing.
-- HTML files only bring pictures stored inside the file itself. Pictures kept in separate files or on a website are never fetched.
+- HTML files only bring pictures stored inside the file itself. Pictures kept in separate files or on a website are not fetched, except when you add a page by its address.
 - The book's own fonts, colors, and page layout are not kept.
+
+### Pages from a website
+
+Paste one or more web addresses into the box under the drop area and choose **Add web page**. The page joins the list like any other file, and the ⤓ button on its row saves it as a single HTML file with its pictures inside. Direct links to PDFs, pictures, and documents work too.
+
+Browsers only allow this for websites that permit it, and **most don't**. There is no server here to get around that, so for those pages save a copy yourself and drop it in:
+
+- **Chrome or Edge:** press Ctrl+S (⌘S on a Mac) and choose *Webpage, Single File*. This keeps the most pictures.
+- **Other computer browsers:** drag the **Save page** button from the app to your bookmarks bar, then click it on the page you want. It downloads the page as one HTML file, including pages you are signed in to. Pictures hosted on another site may be missing, and some websites block bookmark buttons.
+
+For pages from a website, menus, sidebars, and footers are left out of the PDF when the page marks its main content. Scripts are removed from saved pages.
 
 ## Page ranges
 
@@ -73,7 +84,7 @@ Each image becomes one page, sized to the image and scaled down if it is very la
 
 ## Privacy
 
-Input files are read and processed in the browser. The app has no backend and does not transmit your files. The standalone HTML embeds pdf-lib and needs no external library request. When using the repository's separate files, `pdf-lib.min.js` must be beside `index.html` (or the CDN fallback needs internet access).
+The only time the app contacts another website is when you add a web address: your browser then asks that site for the page and its pictures. Input files are read and processed in the browser. The app has no backend and does not transmit your files. The standalone HTML embeds pdf-lib and needs no external library request. When using the repository's separate files, `pdf-lib.min.js` must be beside `index.html` (or the CDN fallback needs internet access).
 
 ## Limitations
 
