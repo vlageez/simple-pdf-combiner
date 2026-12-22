@@ -23,16 +23,24 @@ Open the app at https://vlageez.github.io/simple-pdf-combiner/, or open `index.h
 | Excel | XLSX, XLSM, XLTX, XLTM | Cell values, each visible sheet starting on a new page |
 | LibreOffice | ODT, ODP, ODS, ODG, their templates, and flat FODT/FODP/FODS/FODG | Text |
 | Apple | Pages, Keynote, Numbers | The preview stored in the file: a full PDF in older files, often only a first-page picture in newer ones |
-| Books and web | EPUB, HTML, RTF | Text |
+| Books and web pages | EPUB, HTML | Text with headings, bold and italics, lists, and working links; EPUB also keeps its table of contents |
+| Rich text | RTF | Text |
 | Plain text | TXT, Markdown, CSV, JSON, XML, YAML, logs, subtitles, and most source code | Text in a fixed-width font |
 
 The old binary formats DOC, XLS, and PPT are not supported; save those as DOCX, XLSX, PPTX, or PDF first.
 
 ### Document conversion
 
-Documents are converted from their **text only**. Fonts, styling, pictures, charts, headers and footers, footnotes, and speaker notes are left out, and table rows become `cell | cell` lines. Page numbers refer to the converted pages, not the original's. If appearance matters, export the document to PDF first and add that.
+Most documents are converted from their **text only** (EPUB and HTML keep more, see below). Fonts, styling, pictures, charts, headers and footers, footnotes, and speaker notes are left out, and table rows become `cell | cell` lines. Page numbers refer to the converted pages, not the original's. If appearance matters, export the document to PDF first and add that.
 
 The text stays searchable and selectable. Pages with characters outside the standard PDF fonts (Chinese, Arabic, Cyrillic, emoji, and so on) are added as pictures instead, so those pages can't be searched.
+
+### EPUB and HTML
+
+- **Headings** keep their size and weight.
+- **Links** stay clickable, both to websites and to other places in the book, such as footnotes. A link to a page you left out with a page range becomes plain text.
+- **Table of contents:** an EPUB's contents list becomes the PDF's bookmarks panel. If the book has no contents page of its own, a linked one is added at the start. Without a contents list, bookmarks are made from the headings.
+- Pictures, covers, and the book's own fonts and colors are not kept.
 
 ## Page ranges
 

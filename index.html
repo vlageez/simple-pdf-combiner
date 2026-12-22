@@ -130,7 +130,7 @@
 </div>
 
 <script>
-const { PDFDocument, StandardFonts, rgb } = window.PDFLib || {};
+const { PDFDocument, PDFName, PDFString, PDFHexString, StandardFonts, rgb } = window.PDFLib || {};
 
 const listEl   = document.getElementById('list');
 const dropEl   = document.getElementById('drop');
@@ -229,7 +229,7 @@ function render() {
     info.textContent = it.error ? it.error : it.loading ? 'reading…' : [
       it.kind === 'image' ? 'image · ' + Math.round(it.w) + ' × ' + Math.round(it.h)
         : (it.kind === 'document' ? extOf(it.name).toUpperCase() + ' · ' : '') + plural(it.pageCount, 'page'),
-      it.kind === 'document' && it.layout !== 'mono' ? 'text only' : it.note,
+      it.kind === 'document' && it.layout !== 'mono' ? (it.anchors ? 'text and links' : 'text only') : it.note,
       fmtSize(it.size)
     ].filter(Boolean).join(' · ');
     meta.append(name, info);
@@ -960,37 +960,167 @@ function readOdf(xml) {
   return { layout: 'page', paras };
 }
 
-/* ---------- HTML, EPUB, RTF, plain text ---------- */
+/* ---------- HTML and EPUB: headings, links and contents are kept ---------- */
 
 const HTML_BLOCK = new Set(words(`address article aside blockquote body caption center dd details dialog div dl dt
   fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section summary table
-  tbody tfoot thead tr ul`));
+  tbody tfoot thead ul`));
 const HTML_SKIP = new Set(words('script style noscript template head title iframe object svg canvas video audio select button'));
+const EPUB_NS = 'http://www.idpf.org/2007/ops';
+const epubType = n => n.getAttributeNS(EPUB_NS, 'type') || n.getAttribute('epub:type') || '';
 
-function htmlParas(root) {
-  let s = '';
-  (function walk(node, pre) {
-    for (const n of node.childNodes) {
-      if (n.nodeType === 3) { s += pre ? n.data : n.data.replace(/\s+/g, ' '); continue; }
-      if (n.nodeType !== 1 || HTML_SKIP.has(n.localName) || n.hasAttribute('hidden')) continue;
-      if (n.localName === 'br') { s += '\n'; continue; }
-      if (n.localName === 'tr') {
-        s += '\r' + joinRow([...n.children].map(c => flatCell(htmlParas(c)))) + '\r';
-        continue;
-      }
-      const block = HTML_BLOCK.has(n.localName);
-      if (block) s += '\r';
-      if (n.localName === 'li') s += '• ';
-      walk(n, pre || n.localName === 'pre');
-      if (block) s += '\r';
-    }
-  })(root, false);
-  return s.split(/\r+/).map(p => p.split('\n').map(l => l.trimEnd()).join('\n').replace(/^\n+|\s+$/g, ''))
-    .map(p => p.includes('\n') ? p : p.trim())
-    .filter(p => p.trim() && p.trim() !== '•');
+// A place inside a document, written "file#id"; "file#" is the start of the file.
+function linkTarget(path, href) {
+  const at = href.indexOf('#'), file = at < 0 ? href : href.slice(0, at);
+  let id = at < 0 ? '' : href.slice(at + 1);
+  try { id = decodeURIComponent(id); } catch (e) { /* keep as written */ }
+  return (file ? resolvePath(dirOf(path), file) : path) + '#' + id;
 }
+
+function readLink(path, href) {
+  href = (href || '').trim();
+  if (!href) return null;
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(href) && !href.startsWith('//')) return { target: linkTarget(path, href) };
+  if (!/^(https?|mailto|tel):/i.test(href)) return null;
+  try { return { url: new URL(href).href.replace(/[()\\]/g, c => '%' + c.charCodeAt(0).toString(16)) }; }
+  catch (e) { return null; }
+}
+
+// Read a page into blocks: { runs, level (1-6 for headings), indent, marker, pre }.
+// A run is { text, b, i, mono, shift, link } or { anchor } for a spot that links can point to.
+function htmlBlocks(root, path) {
+  const blocks = [];
+  let cur = null, marker = '', separators = '';
+
+  const visible = b => b.runs.some(r => r.text && r.text.trim());
+  function newBlock(ctx) {
+    let runs = [];
+    if (cur && visible(cur)) blocks.push(cur);
+    else if (cur) runs = cur.runs.filter(r => r.anchor);     // an empty element can still be a link target
+    cur = { runs, level: ctx.level || 0, indent: ctx.indent, marker: '', pre: !!ctx.pre };
+  }
+  function addText(text, ctx) {
+    if (!ctx.pre) {
+      text = text.replace(/[ \t\r\n\f]+/g, ' ');
+      const last = cur.runs.findLast(r => r.text);
+      if (!last || /[ \n]$/.test(last.text)) text = text.replace(/^ /, '');
+    }
+    if (!text) return;
+    if (text.trim()) {
+      if (marker) { cur.marker = marker; marker = ''; }
+      if (separators) { cur.runs.push({ text: separators }); separators = ''; }
+    }
+    const { b, i, mono, shift, link } = ctx;
+    cur.runs.push({ text, b, i, mono, shift, link });
+  }
+
+  function walk(node, ctx) {
+    let number = +node.getAttribute('start') || 1;
+    for (const n of node.childNodes) {
+      if (n.nodeType === 3 || n.nodeType === 4) { addText(n.data, ctx); continue; }
+      if (n.nodeType !== 1 || HTML_SKIP.has(n.localName) || n.hasAttribute('hidden')) continue;
+      const tag = n.localName, c = { ...ctx };
+      if (tag === 'br') { cur.runs.push({ text: ctx.cell ? ' ' : '\n' }); continue; }
+
+      const block = HTML_BLOCK.has(tag) || tag === 'tr';
+      if (/^h[1-6]$/.test(tag)) { c.level = +tag[1]; c.b = true; }
+      else if (tag === 'b' || tag === 'strong' || tag === 'th') c.b = true;
+      else if (tag === 'i' || tag === 'em' || tag === 'cite' || tag === 'dfn' || tag === 'var') c.i = true;
+      else if (tag === 'pre') { c.pre = true; c.mono = true; }
+      else if (tag === 'code' || tag === 'kbd' || tag === 'samp' || tag === 'tt') c.mono = true;
+      else if (tag === 'sup' || tag === 'sub') c.shift = tag;
+      else if (tag === 'nav') c.nav = true;                  // contents lists: indented, not bulleted
+      else if (tag === 'blockquote' || tag === 'dd' || tag === 'ol' || tag === 'ul') c.indent++;
+      else if (tag === 'a' && n.hasAttribute('href')) c.link = readLink(path, n.getAttribute('href'));
+
+      if (block && !ctx.cell) newBlock(c);
+      else if (block) addText(' ', ctx);
+      for (const id of new Set([n.getAttribute('id'), tag === 'a' && n.getAttribute('name')]))
+        if (id) cur.runs.push({ anchor: path + '#' + id });
+
+      if (tag === 'li' && !ctx.cell) {
+        if (node.localName === 'ol') number = +n.getAttribute('value') || number;
+        marker = ctx.nav ? '' : node.localName === 'ol' ? number++ + '.' : '•';
+      } else if (tag === 'tr' && !ctx.cell) separators = '';
+      else if (tag === 'td' || tag === 'th') { if (n.previousElementSibling) separators += ' | '; c.cell = true; }
+      walk(n, c);
+      if (tag === 'li') marker = '';
+      if (tag === 'tr') separators = '';
+      if (block && !ctx.cell) newBlock(ctx);
+      else if (block) addText(' ', ctx);
+    }
+  }
+
+  const top = { indent: 0 };
+  newBlock(top);
+  cur.runs.push({ anchor: path + '#' });
+  if (root.getAttribute('id')) cur.runs.push({ anchor: path + '#' + root.getAttribute('id') });
+  walk(root, top);
+  newBlock(top);
+  if (cur.runs.length) blocks.push(cur);
+  return blocks;
+}
+
+const plainText = b => b.runs.map(r => r.text || '').join('').replace(/\s+/g, ' ').trim();
+
+// Bookmarks made from the headings, for documents without a contents list of their own.
+function headingOutline(blocks) {
+  const top = [], stack = [{ level: 0, children: top }];
+  blocks.forEach((b, i) => {
+    if (!b.level || b.level > 3) return;
+    const node = { title: plainText(b), target: 'heading#' + i, level: b.level, children: [] };
+    b.runs.unshift({ anchor: node.target });
+    while (stack[stack.length - 1].level >= b.level) stack.pop();
+    stack[stack.length - 1].children.push(node);
+    stack.push(node);
+  });
+  return top;
+}
+
 // Parsed documents are inert: their scripts don't run and their images aren't fetched.
-const readHtml = bytes => htmlParas(new DOMParser().parseFromString(decodeText(bytes), 'text/html').body);
+function readHtml(bytes) {
+  const blocks = htmlBlocks(new DOMParser().parseFromString(decodeText(bytes), 'text/html').body, 'page');
+  return { blocks, outline: headingOutline(blocks) };
+}
+
+// EPUB pages are XHTML; read them as such, or as ordinary HTML if they are malformed.
+function parseXhtml(bytes) {
+  const text = decodeText(bytes), doc = new DOMParser().parseFromString(text, 'application/xhtml+xml');
+  if (!doc.getElementsByTagName('parsererror').length && all(doc, 'body').length) return doc;
+  return new DOMParser().parseFromString(text, 'text/html');
+}
+
+// The book's own contents list: EPUB 3 "nav" page, or EPUB 2 NCX file.
+async function epubContents(zip, opf, items) {
+  const tidy = s => s.replace(/\s+/g, ' ').trim();
+  const clean = list => list.filter(e => e.title && (e.target || e.children.length));
+
+  const navItem = items.find(i => words(i.properties).includes('nav'));
+  const navBytes = navItem && await zip.bytes(navItem.path);
+  if (navBytes) {
+    const navs = all(parseXhtml(navBytes), 'nav');
+    const nav = navs.find(n => words(epubType(n)).includes('toc')) || navs.find(n => !epubType(n));
+    const readList = ol => clean([...ol.children].filter(li => li.localName === 'li').map(li => {
+      const a = all(li, 'a').find(x => x.closest('li') === li), sub = child(li, 'ol');
+      const label = a || [...li.children].find(x => x !== sub);
+      const link = a && readLink(navItem.path, a.getAttribute('href'));
+      return { title: tidy(label ? label.textContent : ''), target: link && link.target, children: sub ? readList(sub) : [] };
+    }));
+    const list = nav && all(nav, 'ol')[0], entries = list ? readList(list) : [];
+    if (entries.length) return entries;
+  }
+
+  const spine = all(opf, 'spine')[0], tocId = spine && spine.getAttribute('toc');
+  const ncxItem = items.find(i => i.id === tocId) || items.find(i => i.type === 'application/x-dtbncx+xml');
+  let ncx = null;
+  try { ncx = ncxItem && await zip.xml(ncxItem.path); } catch (e) { /* a broken contents file shouldn't lose the book */ }
+  const map = ncx && all(ncx, 'navMap')[0];
+  const readPoints = node => clean([...node.children].filter(n => n.localName === 'navPoint').map(n => {
+    const label = child(n, 'navLabel'), content = child(n, 'content'), src = content && content.getAttribute('src');
+    return { title: tidy(label ? label.textContent : ''), target: src && linkTarget(ncxItem.path, src), children: readPoints(n) };
+  }));
+  return map ? readPoints(map) : [];
+}
 
 async function readEpub(zip) {
   const container = await zip.xml('META-INF/container.xml');
@@ -998,14 +1128,41 @@ async function readEpub(zip) {
   const opfPath = root && root.getAttribute('full-path');
   const opf = opfPath && await zip.xml(opfPath);
   if (!opf) throw new Error('This is not a readable EPUB book.');
-  const files = new Map(all(opf, 'item').map(i => [i.getAttribute('id'), resolvePath(dirOf(opfPath), i.getAttribute('href') || '')]));
-  const paras = [];
+  const items = all(opf, 'item').map(i => ({
+    id: i.getAttribute('id'), path: resolvePath(dirOf(opfPath), i.getAttribute('href') || ''),
+    type: i.getAttribute('media-type') || '', properties: i.getAttribute('properties') || ''
+  }));
+
+  const chapters = [];
   for (const ref of all(opf, 'itemref')) {                   // the book's reading order
-    const bytes = await zip.bytes(files.get(ref.getAttribute('idref')));
-    if (bytes) paras.push(PAGE_BREAK, ...readHtml(bytes));
+    const item = items.find(i => i.id === ref.getAttribute('idref'));
+    const bytes = item && await zip.bytes(item.path);
+    const body = bytes && all(parseXhtml(bytes), 'body')[0];
+    if (body) chapters.push(htmlBlocks(body, item.path));
   }
-  return { layout: 'page', paras };
+
+  const contents = await epubContents(zip, opf, items);
+  const flat = (list, depth) => list.flatMap(e => [{ ...e, depth }, ...flat(e.children, depth + 1)]);
+  const entries = flat(contents, 0);
+  // Add a contents page, unless one of the book's own pages already links to most of its main sections.
+  let main = contents;
+  while (main.length === 1 && main[0].children.length) main = main[0].children;
+  const targets = new Set(main.map(e => e.target).filter(Boolean));
+  const hasPage = chapters.some(blocks => {
+    const linked = new Set(blocks.flatMap(b => b.runs).map(r => r.link && r.link.target).filter(t => targets.has(t)));
+    return linked.size >= targets.size * .6;
+  });
+  if (targets.size > 1 && !hasPage) chapters.unshift([
+    { runs: [{ text: 'Contents', b: true }], level: 1, indent: 0 },
+    ...entries.map(e => ({ runs: [{ text: e.title, link: e.target && { target: e.target } }], level: 0, indent: e.depth, tight: true }))
+  ]);
+
+  const blocks = chapters.flatMap(c => [PAGE_BREAK, ...c]);
+  const title = [...all(opf, 'title')].map(t => t.textContent.trim()).find(Boolean) || '';
+  return { blocks, title, outline: contents.length ? contents : headingOutline(blocks) };
 }
+
+/* ---------- RTF and plain text ---------- */
 
 const RTF_SKIP = new Set(words(`fonttbl colortbl stylesheet info pict object header headerl headerr headerf footer footerl
   footerr footerf footnote annotation fldinst themedata colorschememapping latentstyles datastore listtable
@@ -1074,6 +1231,12 @@ const LAYOUTS = {
 const expandTabs = s => s.includes('\t')
   ? s.split('\t').reduce((a, b) => a + ' '.repeat(4 - [...a].length % 4) + b) : s;
 
+// Drop characters that can't be printed and settle on plain spaces and bullets.
+const cleanText = (s, keepBreaks) => expandTabs(s)
+  .replace(/[\u0000-\u001f\u007f\u00ad\u200b\ufeff]/g, c => keepBreaks && c === '\n' ? c : '')
+  .replace(/[\u00a0\u2007\u202f]/g, ' ')
+  .replace(/[\uf000-\uf0ff]/g, '•');                         // Symbol/Wingdings bullets
+
 let measureCtx = null;
 
 function wrapLine(text, L) {
@@ -1104,8 +1267,7 @@ function paginate(paras, layout) {
     if (para === PAGE_BREAK) { flush(); continue; }
     if (L.gap && cur.length && cur.length < perPage) cur.push('');
     for (const raw of para.split('\n')) {
-      const clean = expandTabs(raw).replace(/[\u0000-\u001f\u007f\u200b\ufeff]/g, '').replace(/[\u00a0\u2007\u202f]/g, ' ')
-        .replace(/[\uf000-\uf0ff]/g, '•');                  // Symbol/Wingdings bullets
+      const clean = cleanText(raw);
       for (const line of wrapLine(clean, L)) {
         if (cur.length >= perPage) flush();
         cur.push(line);
@@ -1114,6 +1276,106 @@ function paginate(paras, layout) {
   }
   flush();
   return pages;
+}
+
+/* ---------- laying out blocks with headings and links ---------- */
+
+const HEADING_SIZE = [0, 22, 18, 15, 13, 12, 11.5];
+const fontKey = r => (r.mono ? 'Courier' : 'Helvetica') + (r.b ? 'Bold' : '') + (r.i ? 'Oblique' : '');
+const cssFont = (key, size) => (key.includes('Oblique') ? 'italic ' : '') + (key.includes('Bold') ? 'bold ' : '') +
+  size + 'px ' + (key.startsWith('Courier') ? MONO : SANS);
+
+// Returns pages of positioned text pieces, plus where every link target ended up.
+function layoutBlocks(blocks) {
+  const L = LAYOUTS.page, bottom = L.h - L.margin, pages = [], anchors = new Map(), widths = new Map();
+  measureCtx = measureCtx || document.createElement('canvas').getContext('2d');
+  measureCtx.fontKerning = 'none';                           // the PDF text isn't kerned either
+  let page = null, y = 0, waiting = [], fontNow = '';
+
+  const measure = (text, font, size) => {
+    const key = font + size + ' ' + text;
+    let w = widths.get(key);
+    if (w === undefined) {
+      const css = cssFont(font, size);
+      if (css !== fontNow) { measureCtx.font = css; fontNow = css; }
+      widths.set(key, w = measureCtx.measureText(text).width);
+    }
+    return w;
+  };
+  const newPage = () => { page = []; pages.push(page); y = L.margin; };
+
+  for (const b of blocks) {
+    if (b === PAGE_BREAK) { page = null; continue; }
+    const base = b.level ? HEADING_SIZE[b.level] : b.pre ? 9.5 : L.size, lead = base * 1.35;
+    const left = L.margin + Math.min(b.indent, 8) * 20, width = L.w - L.margin - left;
+
+    // Break the runs into lines of pieces that share one style.
+    const lines = [];
+    let line, x, gap = null, word = [], wordWidth = 0;
+    const newLine = () => { line = { pieces: [], anchors: [] }; lines.push(line); x = 0; };
+    const put = p => {
+      const last = line.pieces[line.pieces.length - 1];
+      if (last && last.run === p.run) { last.text += p.text; last.width += p.width; }
+      else line.pieces.push({ ...p, x });
+      x += p.width;
+    };
+    const endWord = () => {
+      if (!word.length) return;
+      if (x && x + (gap ? gap.width : 0) + wordWidth > width) newLine();
+      else if (gap && (x || b.pre)) put(gap);
+      gap = null;
+      for (const p of word) {
+        if (wordWidth <= width) { put(p); continue; }
+        for (const ch of p.text) {                           // a word wider than the page
+          const w = measure(ch, p.font, p.size);
+          if (x && x + w > width) newLine();
+          put({ ...p, text: ch, width: w });
+        }
+      }
+      word = []; wordWidth = 0;
+    };
+    newLine();
+    for (const run of b.runs) {
+      if (run.anchor) { line.anchors.push(run.anchor); continue; }
+      const font = fontKey(run), size = run.shift ? base * .7 : base;
+      // Chinese and Japanese can break between any two characters.
+      for (const text of cleanText(run.text, true).match(/\n|[^\S\n]+|[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]|[^\s\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]+/g) || []) {
+        if (text === '\n') { endWord(); gap = null; newLine(); continue; }
+        const piece = { run, text, font, size, width: measure(text, font, size) };
+        if (!text.trim()) { endWord(); gap = piece; continue; }
+        const single = /^[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]$/.test(text);
+        if (single) endWord();
+        word.push(piece); wordWidth += piece.width;
+        if (single) endWord();
+      }
+    }
+    endWord();
+    while (lines.length > 1 && !lines[lines.length - 1].pieces.length) waiting.push(...lines.pop().anchors);
+
+    if (!lines.some(l => l.pieces.length)) { lines.forEach(l => waiting.push(...l.anchors)); continue; }
+    if (page && page.length) y += b.level ? base * .9 : b.tight ? 3 : b.marker ? 4 : 8;
+    // Keep a heading together with the start of the text below it.
+    const need = b.level ? Math.min(lines.length, 4) * lead + 3 * L.lead : lead;
+    if (!page || (page.length && y + need > bottom)) newPage();
+
+    lines.forEach((l, i) => {
+      if (y + lead > bottom + .01) newPage();
+      for (const a of [...waiting, ...l.anchors]) if (!anchors.has(a)) anchors.set(a, { page: pages.length - 1, y });
+      waiting = [];
+      const baseline = y + base;
+      if (!i && b.marker) page.push({
+        text: b.marker, x: left - 5 - measure(b.marker, 'Helvetica', base), y: baseline, font: 'Helvetica', size: base, width: 0
+      });
+      for (const p of l.pieces) page.push({
+        text: p.text, x: left + p.x, y: baseline + (p.run.shift === 'sup' ? -base * .35 : p.run.shift === 'sub' ? base * .15 : 0),
+        font: p.font, size: p.size, width: p.width, link: p.run.link
+      });
+      y += lead;
+    });
+  }
+  // Targets after the last piece of text lead to the end of the document.
+  if (pages.length) for (const a of waiting) if (!anchors.has(a)) anchors.set(a, { page: pages.length - 1, y: L.margin });
+  return { pages, anchors };
 }
 
 const APPLE = 'This Apple file has no built-in preview. Export it as PDF from Pages, Keynote or Numbers.';
@@ -1132,7 +1394,7 @@ async function readDocument(item) {
     case 'fodf': r = readOdf(parseXml(b, item.name)); break;
     case 'epub': r = await readEpub(openZip(b)); break;
     case 'rtf':  r = { layout: 'page', paras: rtfParas(b) }; break;
-    case 'html': r = { layout: 'page', paras: readHtml(b) }; break;
+    case 'html': r = readHtml(b); break;
     case 'iwork': {
       const zip = openZip(b);
       const pdf = zip.names.find(n => /(^|\/)QuickLook\/Preview\.pdf$/i.test(n));
@@ -1149,6 +1411,12 @@ async function readDocument(item) {
       r = { layout: 'mono', paras: textParas(b) };
     }
   }
+  if (r.blocks) {
+    const { pages, anchors } = layoutBlocks(r.blocks);
+    if (!pages.length) throw new Error('No readable text found in this file.');
+    Object.assign(item, { layout: 'page', textPages: pages, anchors, outline: r.outline, title: r.title || '', pageCount: pages.length });
+    return;
+  }
   item.layout = r.layout;
   item.textPages = r.slides
     ? r.slides.flatMap(lines => { const p = paginate(lines, r.layout); return p.length ? p : [[]]; })
@@ -1157,28 +1425,104 @@ async function readDocument(item) {
   item.pageCount = item.textPages.length;
 }
 
+const LINK_COLOR = [.08, .33, .75], TEXT_COLOR = [.09, .09, .09];
+
+const linePieces = (lines, L) => lines.map((text, i) => ({
+  text, x: L.margin, y: L.margin + L.size + i * L.lead, size: L.size, font: L.mono ? 'Courier' : 'Helvetica'
+}));
+
 // Real, searchable text when the built-in PDF fonts cover it; a picture of the page otherwise
 // (Chinese, Arabic, emoji…), because those fonts only include Western characters.
-async function addTextPage(out, fonts, lines, layout) {
-  const L = LAYOUTS[layout], page = out.addPage([L.w, L.h]);
-  const key = L.mono ? 'Courier' : 'Helvetica';
-  const font = fonts[key] || (fonts[key] = await out.embedFont(StandardFonts[key]));
+async function addTextPage(out, fonts, pieces, L) {
+  const page = out.addPage([L.w, L.h]);
+  pieces = pieces.filter(p => p.text.trim());
+  for (const { font } of pieces) fonts[font] = fonts[font] || await out.embedFont(StandardFonts[font]);
   try {
-    lines.forEach(l => font.encodeText(l));
+    pieces.forEach(p => fonts[p.font].encodeText(p.text));
   } catch (e) {
     const scale = 2, cv = document.createElement('canvas');
     cv.width = L.w * scale; cv.height = L.h * scale;
     const ctx = cv.getContext('2d');
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
     ctx.scale(scale, scale);
-    ctx.fillStyle = '#171717'; ctx.font = L.size + 'px ' + (L.mono ? MONO : SANS);
-    lines.forEach((l, i) => ctx.fillText(l, L.margin, L.margin + L.size + i * L.lead));
+    ctx.fontKerning = 'none';
+    for (const p of pieces) {
+      ctx.fillStyle = 'rgb(' + (p.color || TEXT_COLOR).map(c => Math.round(c * 255)) + ')';
+      ctx.font = cssFont(p.font, p.size);
+      ctx.fillText(p.text, p.x, p.y);
+    }
     page.drawImage(await out.embedPng(await canvasBytes(cv, 'image/png')), { x: 0, y: 0, width: L.w, height: L.h });
-    return;
+    return page;
   }
-  lines.forEach((l, i) => {
-    if (l.trim()) page.drawText(l, { x: L.margin, y: L.h - L.margin - L.size - i * L.lead, size: L.size, font, color: rgb(.09, .09, .09) });
+  for (const p of pieces)
+    page.drawText(p.text, { x: p.x, y: L.h - p.y, size: p.size, font: fonts[p.font], color: rgb(...(p.color || TEXT_COLOR)) });
+  return page;
+}
+
+// Add the chosen pages of a document with its links; returns its bookmarks.
+async function addDocument(out, fonts, it, indices) {
+  const L = LAYOUTS[it.layout];
+  if (!it.anchors) {
+    for (const i of indices) await addTextPage(out, fonts, linePieces(it.textPages[i], L), L);
+    return [];
+  }
+  const ctx = out.context, added = new Map(), links = [];
+  const spot = target => {                                   // null if that page was left out
+    const a = target && (it.anchors.get(target) || it.anchors.get(target.replace(/#.*$/, '#')));
+    return a && indices.includes(a.page) ? a : null;
+  };
+  const dest = a => ctx.obj([added.get(a.page).ref, 'XYZ', null, L.h - a.y + 4, null]);
+
+  for (const i of indices) {
+    const pieces = it.textPages[i].map(p => {
+      const works = p.link && (p.link.url || spot(p.link.target));
+      return works ? { ...p, color: LINK_COLOR } : { ...p, link: null };
+    });
+    const page = await addTextPage(out, fonts, pieces, L);
+    if (!added.has(i)) added.set(i, page);
+    links.push([page, pieces.filter(p => p.link)]);
+  }
+  for (const [page, pieces] of links) {
+    if (!pieces.length) continue;
+    page.node.set(PDFName.of('Annots'), ctx.obj(pieces.map(p => ctx.register(ctx.obj({
+      Type: 'Annot', Subtype: 'Link', Border: [0, 0, 0],
+      Rect: [p.x, L.h - p.y - p.size * .25, p.x + p.width, L.h - p.y + p.size * .85],
+      ...(p.link.url ? { A: { S: 'URI', URI: PDFString.of(p.link.url) } } : { Dest: dest(spot(p.link.target)) })
+    })))));
+  }
+
+  const bookmarks = list => list.flatMap(e => {
+    const children = bookmarks(e.children), a = spot(e.target);
+    if (!a && !children.length) return [];
+    return [{ title: e.title, dest: a ? dest(a) : children[0].dest, children }];
   });
+  return bookmarks(it.outline);
+}
+
+// Write the bookmarks panel (the PDF's own table of contents).
+function writeBookmarks(out, list) {
+  if (!list.length) return;
+  const ctx = out.context;
+  const write = (nodes, parent) => {
+    const refs = nodes.map(() => ctx.nextRef());
+    nodes.forEach((n, i) => {
+      const kids = n.children.length ? write(n.children, refs[i]) : null;
+      const d = ctx.obj({ Title: PDFHexString.fromText(n.title), Parent: parent, Dest: n.dest });
+      if (i) d.set(PDFName.of('Prev'), refs[i - 1]);
+      if (i < refs.length - 1) d.set(PDFName.of('Next'), refs[i + 1]);
+      if (kids) {
+        d.set(PDFName.of('First'), kids[0]);
+        d.set(PDFName.of('Last'), kids[kids.length - 1]);
+        d.set(PDFName.of('Count'), ctx.obj(-kids.length));   // negative: shown collapsed
+      }
+      ctx.assign(refs[i], d);
+    });
+    return refs;
+  };
+  const root = ctx.nextRef(), top = write(list, root);
+  ctx.assign(root, ctx.obj({ Type: 'Outlines', First: top[0], Last: top[top.length - 1], Count: top.length }));
+  out.catalog.set(PDFName.of('Outlines'), root);
+  out.catalog.set(PDFName.of('PageMode'), PDFName.of('UseOutlines'));
 }
 
 /* ---------- loading ---------- */
@@ -1206,7 +1550,8 @@ async function addFiles(fileList) {
     const { kind, format } = classify(file);
     return { file, item: {
       id: nextId++, kind, format, name: file.name, size: file.size, mime: file.type || '', w: 0, h: 0, orient: 1,
-      bytes: null, pageCount: 0, error: null, range: '', note: '', layout: '', textPages: null, loading: true
+      bytes: null, pageCount: 0, error: null, range: '', note: '', layout: '', textPages: null,
+      anchors: null, outline: [], title: '', loading: true
     } };
   });
   items.push(...added.map(a => a.item));
@@ -1249,7 +1594,7 @@ async function combine() {
   say('Combining…');
 
   try {
-    const out = await PDFDocument.create(), fonts = {}, failed = [];
+    const out = await PDFDocument.create(), fonts = {}, failed = [], bookmarks = [];
 
     for (const it of usable) {
       // One bad file is reported and left out; it no longer stops the rest.
@@ -1263,7 +1608,11 @@ async function combine() {
         const indices = parseRange(it.range, it.pageCount);
         if (!indices) throw new Error('Invalid page range.');
         if (it.kind === 'document') {
-          for (const i of indices) await addTextPage(out, fonts, it.textPages[i], it.layout);
+          const marks = await addDocument(out, fonts, it, indices);
+          // With other files in the mix, group each document's bookmarks under its title.
+          if (marks.length && usable.length > 1)
+            bookmarks.push({ title: it.title || it.name, dest: marks[0].dest, children: marks });
+          else bookmarks.push(...marks);
           continue;
         }
         const src = await PDFDocument.load(it.bytes, { ignoreEncryption: true });
@@ -1278,6 +1627,7 @@ async function combine() {
     if (failed.length) render();
     if (!out.getPageCount()) throw new Error('nothing could be combined.' + left);
 
+    writeBookmarks(out, bookmarks);
     out.setTitle('Combined PDF');
     out.setProducer('PDF, Image & Document Combiner');
     out.setCreationDate(new Date());
