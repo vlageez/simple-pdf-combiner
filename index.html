@@ -229,7 +229,8 @@ function render() {
     info.textContent = it.error ? it.error : it.loading ? 'reading…' : [
       it.kind === 'image' ? 'image · ' + Math.round(it.w) + ' × ' + Math.round(it.h)
         : (it.kind === 'document' ? extOf(it.name).toUpperCase() + ' · ' : '') + plural(it.pageCount, 'page'),
-      it.kind === 'document' && it.layout !== 'mono' ? (it.anchors ? 'text and links' : 'text only') : it.note,
+      it.kind === 'document' && it.layout !== 'mono' && (it.anchors ? 'text and links' + (it.pictures ? ' · ' + plural(it.pictures, 'picture') : '') : 'text only'),
+      it.note,
       fmtSize(it.size)
     ].filter(Boolean).join(' · ');
     meta.append(name, info);
@@ -986,30 +987,86 @@ function readLink(path, href) {
   catch (e) { return null; }
 }
 
+// Where a picture comes from: a file inside the book, or data written into the page itself.
+// Returns null for anything that isn't a picture, and src '' for ones that would need the internet.
+const XLINK_NS = 'http://www.w3.org/1999/xlink';
+function readPicture(n, path) {
+  const local = src => /^data:/i.test(src) ? src : /^([a-z][a-z0-9+.-]*:|\/\/)/i.test(src) ? '' : resolvePath(dirOf(path), src);
+  const alt = (n.getAttribute('alt') || n.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  const style = n.getAttribute('style') || '';
+  if (/display\s*:\s*none/i.test(style)) return null;
+  const size = name => ((new RegExp('(?:^|[;\\s])' + name + '\\s*:\\s*([^;]+)', 'i').exec(style) || [])[1] || n.getAttribute(name) || '').trim();
+
+  if (n.localName === 'svg') {
+    const inner = all(n, 'image')[0];                        // usually just a wrapper around a cover picture
+    if (inner) {
+      const href = inner.getAttribute('href') || inner.getAttributeNS(XLINK_NS, 'href') || inner.getAttribute('xlink:href');
+      return href ? { src: local(href.trim()), alt } : null;
+    }
+    if (!n.hasAttribute('viewBox') && !(parseFloat(n.getAttribute('width')) > 0)) return null;
+    return { src: 'data:image/svg+xml,' + encodeURIComponent(new XMLSerializer().serializeToString(n)), alt, width: size('width') };
+  }
+  const src = (n.getAttribute(n.localName === 'object' ? 'data' : 'src') || '').trim();
+  if (n.localName === 'object' && !/^image\//i.test(n.getAttribute('type') || '')) return null;
+  return src ? { src: local(src), alt, width: size('width'), height: size('height') } : null;
+}
+
+// Load every picture the blocks use. Unreadable ones are replaced by their description.
+async function loadPictures(blocks, getFile) {
+  const loaded = new Map(), missing = new Set();
+  let count = 0;
+  for (const run of blocks.flatMap(b => b.runs || [])) {
+    if (run.src === undefined) continue;
+    if (!loaded.has(run.src)) {
+      let pic = null;
+      try {
+        const data = /^data:([^;,]*)([^,]*),([^]*)$/i.exec(run.src);
+        const file = !data ? run.src && await getFile(run.src) : {
+          mime: data[1], bytes: /;\s*base64/i.test(data[2])
+            ? Uint8Array.from(atob(decodeURIComponent(data[3]).replace(/\s+/g, '')), c => c.charCodeAt(0))
+            : new TextEncoder().encode(decodeURIComponent(data[3]))
+        };
+        if (file && file.bytes) {
+          pic = { bytes: file.bytes, mime: file.mime || '', format: '', w: 0, h: 0, orient: 1 };
+          await readImageMeta(pic);
+        }
+      } catch (e) { pic = null; }
+      loaded.set(run.src, pic);
+    }
+    const pic = loaded.get(run.src);
+    if (pic && pic.w > 2 && pic.h > 2) { run.picture = pic; count++; continue; }
+    if (!pic) missing.add(run.src || run);
+    run.text = !pic && run.alt ? '[' + run.alt + ']' : '';
+  }
+  return { count, missing: missing.size };
+}
+
 // Read a page into blocks: { runs, level (1-6 for headings), indent, marker, pre }.
-// A run is { text, b, i, mono, shift, link } or { anchor } for a spot that links can point to.
+// A run is { text, b, i, mono, shift, link }, a picture { src, alt, width, height, link },
+// or { anchor } for a spot that links can point to.
 function htmlBlocks(root, path) {
   const blocks = [];
   let cur = null, marker = '', separators = '';
 
-  const visible = b => b.runs.some(r => r.text && r.text.trim());
+  const visible = b => b.runs.some(r => r.src !== undefined || (r.text && r.text.trim()));
   function newBlock(ctx) {
     let runs = [];
     if (cur && visible(cur)) blocks.push(cur);
     else if (cur) runs = cur.runs.filter(r => r.anchor);     // an empty element can still be a link target
-    cur = { runs, level: ctx.level || 0, indent: ctx.indent, marker: '', pre: !!ctx.pre };
+    cur = { runs, level: ctx.level || 0, indent: ctx.indent, marker: '', pre: !!ctx.pre, caption: !!ctx.caption };
+  }
+  function startContent() {
+    if (marker) { cur.marker = marker; marker = ''; }
+    if (separators) { cur.runs.push({ text: separators }); separators = ''; }
   }
   function addText(text, ctx) {
     if (!ctx.pre) {
       text = text.replace(/[ \t\r\n\f]+/g, ' ');
-      const last = cur.runs.findLast(r => r.text);
-      if (!last || /[ \n]$/.test(last.text)) text = text.replace(/^ /, '');
+      const last = cur.runs.findLast(r => r.text || r.src !== undefined);
+      if (!last || /[ \n]$/.test(last.text || '')) text = text.replace(/^ /, '');
     }
     if (!text) return;
-    if (text.trim()) {
-      if (marker) { cur.marker = marker; marker = ''; }
-      if (separators) { cur.runs.push({ text: separators }); separators = ''; }
-    }
+    if (text.trim()) startContent();
     const { b, i, mono, shift, link } = ctx;
     cur.runs.push({ text, b, i, mono, shift, link });
   }
@@ -1018,8 +1075,15 @@ function htmlBlocks(root, path) {
     let number = +node.getAttribute('start') || 1;
     for (const n of node.childNodes) {
       if (n.nodeType === 3 || n.nodeType === 4) { addText(n.data, ctx); continue; }
-      if (n.nodeType !== 1 || HTML_SKIP.has(n.localName) || n.hasAttribute('hidden')) continue;
+      if (n.nodeType !== 1 || n.hasAttribute('hidden')) continue;
       const tag = n.localName, c = { ...ctx };
+      if (tag === 'img' || tag === 'svg' || tag === 'object') {
+        const pic = readPicture(n, path);
+        if (n.getAttribute('id')) cur.runs.push({ anchor: path + '#' + n.getAttribute('id') });
+        if (pic) { startContent(); cur.runs.push({ ...pic, link: ctx.link }); }
+        continue;
+      }
+      if (HTML_SKIP.has(tag)) continue;
       if (tag === 'br') { cur.runs.push({ text: ctx.cell ? ' ' : '\n' }); continue; }
 
       const block = HTML_BLOCK.has(tag) || tag === 'tr';
@@ -1029,6 +1093,7 @@ function htmlBlocks(root, path) {
       else if (tag === 'pre') { c.pre = true; c.mono = true; }
       else if (tag === 'code' || tag === 'kbd' || tag === 'samp' || tag === 'tt') c.mono = true;
       else if (tag === 'sup' || tag === 'sub') c.shift = tag;
+      else if (tag === 'figcaption') c.caption = true;
       else if (tag === 'nav') c.nav = true;                  // contents lists: indented, not bulleted
       else if (tag === 'blockquote' || tag === 'dd' || tag === 'ol' || tag === 'ul') c.indent++;
       else if (tag === 'a' && n.hasAttribute('href')) c.link = readLink(path, n.getAttribute('href'));
@@ -1061,13 +1126,13 @@ function htmlBlocks(root, path) {
   return blocks;
 }
 
-const plainText = b => b.runs.map(r => r.text || '').join('').replace(/\s+/g, ' ').trim();
+const plainText = b => b.runs.map(r => r.text || r.alt || '').join('').replace(/\s+/g, ' ').trim();
 
 // Bookmarks made from the headings, for documents without a contents list of their own.
 function headingOutline(blocks) {
   const top = [], stack = [{ level: 0, children: top }];
   blocks.forEach((b, i) => {
-    if (!b.level || b.level > 3) return;
+    if (!b.level || b.level > 3 || !plainText(b)) return;
     const node = { title: plainText(b), target: 'heading#' + i, level: b.level, children: [] };
     b.runs.unshift({ anchor: node.target });
     while (stack[stack.length - 1].level >= b.level) stack.pop();
@@ -1078,9 +1143,11 @@ function headingOutline(blocks) {
 }
 
 // Parsed documents are inert: their scripts don't run and their images aren't fetched.
-function readHtml(bytes) {
+// A web page saved on its own can only bring pictures that are written into the file.
+async function readHtml(bytes) {
   const blocks = htmlBlocks(new DOMParser().parseFromString(decodeText(bytes), 'text/html').body, 'page');
-  return { blocks, outline: headingOutline(blocks) };
+  const pictures = await loadPictures(blocks, () => null);
+  return { blocks, pictures, outline: headingOutline(blocks) };
 }
 
 // EPUB pages are XHTML; read them as such, or as ordinary HTML if they are malformed.
@@ -1141,6 +1208,28 @@ async function readEpub(zip) {
     if (body) chapters.push(htmlBlocks(body, item.path));
   }
 
+  // The cover fills the first page. Use the book's own cover page, or add one if it only names a picture.
+  const coverMeta = all(opf, 'meta').find(m => m.getAttribute('name') === 'cover'), coverId = coverMeta && coverMeta.getAttribute('content');
+  const cover = items.find(i => words(i.properties).includes('cover-image')) ||
+    items.find(i => (i.id === coverId || i.path === coverId) && i.type.startsWith('image/'));
+  const onlyPicture = blocks => {
+    const runs = blocks.flatMap(b => b.runs), pics = runs.filter(r => r.src);
+    return pics.length === 1 && !runs.some(r => r.text && r.text.trim()) ? pics[0] : null;
+  };
+  let front = 0;                                             // how many chapters are the cover
+  const at = chapters.slice(0, 3).findIndex((c, i) => {
+    const pic = onlyPicture(c);
+    return pic && (cover ? pic.src === cover.path || !i : !i);
+  });
+  if (at >= 0) {
+    const runs = chapters[at].flatMap(b => b.runs);
+    chapters[at] = [{ runs: [...runs.filter(r => r.anchor), onlyPicture(chapters[at])], cover: true }];
+    front = at + 1;
+  } else if (cover && !chapters.slice(0, 3).some(c => c.some(b => b.runs.some(r => r.src === cover.path)))) {
+    chapters.unshift([{ runs: [{ src: cover.path, alt: '' }], cover: true }]);
+    front = 1;
+  }
+
   const contents = await epubContents(zip, opf, items);
   const flat = (list, depth) => list.flatMap(e => [{ ...e, depth }, ...flat(e.children, depth + 1)]);
   const entries = flat(contents, 0);
@@ -1152,14 +1241,16 @@ async function readEpub(zip) {
     const linked = new Set(blocks.flatMap(b => b.runs).map(r => r.link && r.link.target).filter(t => targets.has(t)));
     return linked.size >= targets.size * .6;
   });
-  if (targets.size > 1 && !hasPage) chapters.unshift([
+  if (targets.size > 1 && !hasPage) chapters.splice(front, 0, [
     { runs: [{ text: 'Contents', b: true }], level: 1, indent: 0 },
     ...entries.map(e => ({ runs: [{ text: e.title, link: e.target && { target: e.target } }], level: 0, indent: e.depth, tight: true }))
   ]);
 
   const blocks = chapters.flatMap(c => [PAGE_BREAK, ...c]);
+  const types = new Map(items.map(i => [i.path, i.type]));
+  const pictures = await loadPictures(blocks, async path => ({ bytes: await zip.bytes(path), mime: types.get(path) }));
   const title = [...all(opf, 'title')].map(t => t.textContent.trim()).find(Boolean) || '';
-  return { blocks, title, outline: contents.length ? contents : headingOutline(blocks) };
+  return { blocks, pictures, title, outline: contents.length ? contents : headingOutline(blocks) };
 }
 
 /* ---------- RTF and plain text ---------- */
@@ -1303,21 +1394,53 @@ function layoutBlocks(blocks) {
     return w;
   };
   const newPage = () => { page = []; pages.push(page); y = L.margin; };
+  const land = (names, top) => {
+    for (const a of [...waiting, ...names]) if (!anchors.has(a)) anchors.set(a, { page: pages.length - 1, y: top });
+    waiting = [];
+  };
 
-  for (const b of blocks) {
-    if (b === PAGE_BREAK) { page = null; continue; }
+  // Size on the page: what the document asks for, else actual size, but never larger than fits.
+  let above = 0;                                             // height of the headings just before this block
+  const pictureSize = (run, base, width) => {
+    // Leave room for a caption, and for a heading that has to stay with the picture.
+    const { w, h } = run.picture, maxHeight = Math.max(200, L.h - 2 * L.margin - 52 - above);
+    const points = (v, whole) => {
+      const m = /^([\d.]+)\s*(px|pt|em|rem|%)?$/i.exec(v || '');
+      return !m ? 0 : m[1] * ({ '%': whole / 100, pt: 1, em: base, rem: L.size }[(m[2] || '').toLowerCase()] || .75);
+    };
+    const wide = points(run.width, width), high = /%/.test(run.height || '') ? 0 : points(run.height, 0);
+    const scale = Math.min(wide ? wide / w : high ? high / h : .75, width / w, maxHeight / h);
+    return { width: w * scale, height: h * scale };
+  };
+  const pictureOnly = b => !!b && !!b.runs && b.runs.some(r => r.picture) && !b.runs.some(r => r.text && r.text.trim());
+
+  for (let n = 0; n < blocks.length; n++) {
+    const b = blocks[n], next = blocks[n + 1];
+    if (b === PAGE_BREAK) { page = null; above = 0; continue; }
+    if (b.cover) {
+      const run = b.runs.find(r => r.picture), names = b.runs.filter(r => r.anchor).map(r => r.anchor);
+      if (!run) { waiting.push(...names); continue; }
+      const { w, h } = run.picture, scale = Math.min(L.w / w, L.h / h);
+      newPage();
+      land(names, 0);
+      page.push({ picture: run.picture, x: (L.w - w * scale) / 2, y: (L.h + h * scale) / 2, width: w * scale, height: h * scale, link: run.link });
+      page = null;
+      continue;
+    }
     const base = b.level ? HEADING_SIZE[b.level] : b.pre ? 9.5 : L.size, lead = base * 1.35;
-    const left = L.margin + Math.min(b.indent, 8) * 20, width = L.w - L.margin - left;
+    const left = L.margin + Math.min(b.indent || 0, 8) * 20, width = L.w - L.margin - left;
 
     // Break the runs into lines of pieces that share one style.
     const lines = [];
     let line, x, gap = null, word = [], wordWidth = 0;
-    const newLine = () => { line = { pieces: [], anchors: [] }; lines.push(line); x = 0; };
+    const newLine = () => { line = { pieces: [], anchors: [], width: 0 }; lines.push(line); x = 0; };
+    const centered = b.caption || pictureOnly(b);
     const put = p => {
       const last = line.pieces[line.pieces.length - 1];
       if (last && last.run === p.run) { last.text += p.text; last.width += p.width; }
       else line.pieces.push({ ...p, x });
       x += p.width;
+      line.width = x;
     };
     const endWord = () => {
       if (!word.length) return;
@@ -1337,9 +1460,16 @@ function layoutBlocks(blocks) {
     newLine();
     for (const run of b.runs) {
       if (run.anchor) { line.anchors.push(run.anchor); continue; }
+      if (run.picture) {
+        endWord();
+        const size = pictureSize(run, base, width);
+        word.push({ run, picture: run.picture, ...size }); wordWidth = size.width - .001;      // .001: rounding
+        endWord();
+        continue;
+      }
       const font = fontKey(run), size = run.shift ? base * .7 : base;
       // Chinese and Japanese can break between any two characters.
-      for (const text of cleanText(run.text, true).match(/\n|[^\S\n]+|[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]|[^\s\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]+/g) || []) {
+      for (const text of cleanText(run.text || '', true).match(/\n|[^\S\n]+|[\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]|[^\s\u3000-\u9fff\uf900-\ufaff\uff00-\uffef]+/g) || []) {
         if (text === '\n') { endWord(); gap = null; newLine(); continue; }
         const piece = { run, text, font, size, width: measure(text, font, size) };
         if (!text.trim()) { endWord(); gap = piece; continue; }
@@ -1354,27 +1484,39 @@ function layoutBlocks(blocks) {
 
     if (!lines.some(l => l.pieces.length)) { lines.forEach(l => waiting.push(...l.anchors)); continue; }
     if (page && page.length) y += b.level ? base * .9 : b.tight ? 3 : b.marker ? 4 : 8;
-    // Keep a heading together with the start of the text below it.
-    const need = b.level ? Math.min(lines.length, 4) * lead + 3 * L.lead : lead;
+    // A picture stands on the line and makes it taller.
+    for (const l of lines) {
+      const tall = Math.max(0, ...l.pieces.map(p => p.picture ? p.height : 0));
+      l.rise = Math.max(tall, base);
+      l.height = tall && l.pieces.every(p => p.picture) ? tall : l.rise + lead - base;
+    }
+    // Keep a heading with the start of what follows, and a picture with its caption.
+    let need = lines[0].height;
+    if (b.level) {
+      above += 8 + lines.reduce((sum, l) => sum + l.height, 0);
+      need = lines.slice(0, 4).reduce((sum, l) => sum + l.height, 0) + 3 * L.lead;
+      if (pictureOnly(next)) need += pictureSize(next.runs.find(r => r.picture), L.size, L.w - 2 * L.margin).height;
+    } else if (pictureOnly(b) && next && next.caption) need += 8 + 2 * L.lead;
     if (!page || (page.length && y + need > bottom)) newPage();
 
     lines.forEach((l, i) => {
-      if (y + lead > bottom + .01) newPage();
-      for (const a of [...waiting, ...l.anchors]) if (!anchors.has(a)) anchors.set(a, { page: pages.length - 1, y });
-      waiting = [];
-      const baseline = y + base;
+      if (page.length && y + l.height > bottom + .01) newPage();
+      land(l.anchors, y);
+      const baseline = y + l.rise, start = left + (centered ? Math.max(0, (width - l.width) / 2) : 0);
       if (!i && b.marker) page.push({
         text: b.marker, x: left - 5 - measure(b.marker, 'Helvetica', base), y: baseline, font: 'Helvetica', size: base, width: 0
       });
-      for (const p of l.pieces) page.push({
-        text: p.text, x: left + p.x, y: baseline + (p.run.shift === 'sup' ? -base * .35 : p.run.shift === 'sub' ? base * .15 : 0),
+      for (const p of l.pieces) page.push(p.picture ? {
+        picture: p.picture, x: start + p.x, y: baseline, width: p.width, height: p.height, link: p.run.link
+      } : {
+        text: p.text, x: start + p.x, y: baseline + (p.run.shift === 'sup' ? -base * .35 : p.run.shift === 'sub' ? base * .15 : 0),
         font: p.font, size: p.size, width: p.width, link: p.run.link
       });
-      y += lead;
+      y += l.height;
     });
+    if (!b.level) above = 0;
   }
-  // Targets after the last piece of text lead to the end of the document.
-  if (pages.length) for (const a of waiting) if (!anchors.has(a)) anchors.set(a, { page: pages.length - 1, y: L.margin });
+  if (pages.length) land([], L.margin);                      // targets after the last content
   return { pages, anchors };
 }
 
@@ -1394,7 +1536,7 @@ async function readDocument(item) {
     case 'fodf': r = readOdf(parseXml(b, item.name)); break;
     case 'epub': r = await readEpub(openZip(b)); break;
     case 'rtf':  r = { layout: 'page', paras: rtfParas(b) }; break;
-    case 'html': r = readHtml(b); break;
+    case 'html': r = await readHtml(b); break;
     case 'iwork': {
       const zip = openZip(b);
       const pdf = zip.names.find(n => /(^|\/)QuickLook\/Preview\.pdf$/i.test(n));
@@ -1414,7 +1556,8 @@ async function readDocument(item) {
   if (r.blocks) {
     const { pages, anchors } = layoutBlocks(r.blocks);
     if (!pages.length) throw new Error('No readable text found in this file.');
-    Object.assign(item, { layout: 'page', textPages: pages, anchors, outline: r.outline, title: r.title || '', pageCount: pages.length });
+    Object.assign(item, { layout: 'page', textPages: pages, anchors, outline: r.outline, title: r.title || '', pageCount: pages.length,
+      pictures: r.pictures.count, note: r.pictures.missing ? plural(r.pictures.missing, 'picture') + ' not found' : '' });
     return;
   }
   item.layout = r.layout;
@@ -1435,7 +1578,7 @@ const linePieces = (lines, L) => lines.map((text, i) => ({
 // (Chinese, Arabic, emoji…), because those fonts only include Western characters.
 async function addTextPage(out, fonts, pieces, L) {
   const page = out.addPage([L.w, L.h]);
-  pieces = pieces.filter(p => p.text.trim());
+  pieces = pieces.filter(p => p.text && p.text.trim());
   for (const { font } of pieces) fonts[font] = fonts[font] || await out.embedFont(StandardFonts[font]);
   try {
     pieces.forEach(p => fonts[p.font].encodeText(p.text));
@@ -1466,7 +1609,7 @@ async function addDocument(out, fonts, it, indices) {
     for (const i of indices) await addTextPage(out, fonts, linePieces(it.textPages[i], L), L);
     return [];
   }
-  const ctx = out.context, added = new Map(), links = [];
+  const ctx = out.context, added = new Map(), images = new Map(), links = [];
   const spot = target => {                                   // null if that page was left out
     const a = target && (it.anchors.get(target) || it.anchors.get(target.replace(/#.*$/, '#')));
     return a && indices.includes(a.page) ? a : null;
@@ -1479,6 +1622,13 @@ async function addDocument(out, fonts, it, indices) {
       return works ? { ...p, color: LINK_COLOR } : { ...p, link: null };
     });
     const page = await addTextPage(out, fonts, pieces, L);
+    for (const p of pieces) {
+      if (!p.picture) continue;
+      // Each picture is stored once, however often it appears.
+      if (!images.has(p.picture)) images.set(p.picture, await embedImage(out, p.picture).catch(() => null));
+      const image = images.get(p.picture);
+      if (image) page.drawImage(image, { x: p.x, y: L.h - p.y, width: p.width, height: p.height });
+    }
     if (!added.has(i)) added.set(i, page);
     links.push([page, pieces.filter(p => p.link)]);
   }
@@ -1486,7 +1636,8 @@ async function addDocument(out, fonts, it, indices) {
     if (!pieces.length) continue;
     page.node.set(PDFName.of('Annots'), ctx.obj(pieces.map(p => ctx.register(ctx.obj({
       Type: 'Annot', Subtype: 'Link', Border: [0, 0, 0],
-      Rect: [p.x, L.h - p.y - p.size * .25, p.x + p.width, L.h - p.y + p.size * .85],
+      Rect: p.picture ? [p.x, L.h - p.y, p.x + p.width, L.h - p.y + p.height]
+        : [p.x, L.h - p.y - p.size * .25, p.x + p.width, L.h - p.y + p.size * .85],
       ...(p.link.url ? { A: { S: 'URI', URI: PDFString.of(p.link.url) } } : { Dest: dest(spot(p.link.target)) })
     })))));
   }
@@ -1551,7 +1702,7 @@ async function addFiles(fileList) {
     return { file, item: {
       id: nextId++, kind, format, name: file.name, size: file.size, mime: file.type || '', w: 0, h: 0, orient: 1,
       bytes: null, pageCount: 0, error: null, range: '', note: '', layout: '', textPages: null,
-      anchors: null, outline: [], title: '', loading: true
+      anchors: null, outline: [], title: '', pictures: 0, loading: true
     } };
   });
   items.push(...added.map(a => a.item));
@@ -1608,10 +1759,11 @@ async function combine() {
         const indices = parseRange(it.range, it.pageCount);
         if (!indices) throw new Error('Invalid page range.');
         if (it.kind === 'document') {
-          const marks = await addDocument(out, fonts, it, indices);
+          const first = out.getPageCount(), marks = await addDocument(out, fonts, it, indices);
           // With other files in the mix, group each document's bookmarks under its title.
           if (marks.length && usable.length > 1)
-            bookmarks.push({ title: it.title || it.name, dest: marks[0].dest, children: marks });
+            bookmarks.push({ title: it.title || it.name, children: marks,
+              dest: out.context.obj([out.getPage(first).ref, 'XYZ', null, out.getPage(first).getHeight(), null]) });
           else bookmarks.push(...marks);
           continue;
         }

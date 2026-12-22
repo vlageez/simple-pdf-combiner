@@ -23,7 +23,7 @@ Open the app at https://vlageez.github.io/simple-pdf-combiner/, or open `index.h
 | Excel | XLSX, XLSM, XLTX, XLTM | Cell values, each visible sheet starting on a new page |
 | LibreOffice | ODT, ODP, ODS, ODG, their templates, and flat FODT/FODP/FODS/FODG | Text |
 | Apple | Pages, Keynote, Numbers | The preview stored in the file: a full PDF in older files, often only a first-page picture in newer ones |
-| Books and web pages | EPUB, HTML | Text with headings, bold and italics, lists, and working links; EPUB also keeps its table of contents |
+| Books and web pages | EPUB, HTML | Text with headings, bold and italics, lists, pictures, and working links; EPUB also keeps its cover and table of contents |
 | Rich text | RTF | Text |
 | Plain text | TXT, Markdown, CSV, JSON, XML, YAML, logs, subtitles, and most source code | Text in a fixed-width font |
 
@@ -40,7 +40,10 @@ The text stays searchable and selectable. Pages with characters outside the stan
 - **Headings** keep their size and weight.
 - **Links** stay clickable, both to websites and to other places in the book, such as footnotes. A link to a page you left out with a page range becomes plain text.
 - **Table of contents:** an EPUB's contents list becomes the PDF's bookmarks panel. If the book has no contents page of its own, a linked one is added at the start. Without a contents list, bookmarks are made from the headings.
-- Pictures, covers, and the book's own fonts and colors are not kept.
+- **Cover:** an EPUB's cover fills the first page.
+- **Pictures** appear where they are in the book, shrunk to fit the page if needed. A picture that can't be read is replaced by its description in brackets, and the file's row says how many are missing.
+- HTML files only bring pictures stored inside the file itself. Pictures kept in separate files or on a website are never fetched.
+- The book's own fonts, colors, and page layout are not kept.
 
 ## Page ranges
 
